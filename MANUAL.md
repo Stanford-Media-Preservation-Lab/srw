@@ -2,7 +2,7 @@
 
 **SMPL RAWcooked Workflow** — Stanford Media Preservation Lab
 
-Version 1.5.0 · October 2026
+Version 1.6.0 · December 2026
 
 ---
 
@@ -51,6 +51,7 @@ project-directory/
 | `--start-step` | `1` | Skip steps before this one, treating them as already complete (see [below](#running-a-specific-step-range-start-step--end-step)) |
 | `--end-step` | `10` | Stop after this step instead of continuing to the end (see [below](#running-a-specific-step-range-start-step--end-step)) |
 | `--skip-preflight` | *(off)* | Skip the Step 0 pre-flight check |
+| `--gpu` | *(off)* | Step 6 encodes on the GPU (RAWcooked `-c:v ffv1_vulkan`) instead of the CPU — see [GPU encoding](#gpu-encoding---gpu) |
 | `--disk-space-margin` | *(estimated)* | Required free space on `--output-dir` as a multiple of total source size — overrides the default estimate if set (see [Disk space check](#disk-space-check---disk-space-margin)) |
 
 `--output-dir` is the flag that typically changes between runs/deployments — point it at whichever drive is receiving that batch's output.
@@ -184,6 +185,29 @@ RAWcooked processing completed 26/07/15, 03:45 PM
 This only happens the first time Step 6 actually completes — re-running an already-completed sequence (resume, or a later re-scan for bypassed prompts) doesn't prepend the header again. After completion, `srw` also scans the RAWcooked log for warnings about bypassed prompts or reversibility failures.
 - **Output:** `{output-dir}/{sequence_name}.mkv`, `{output-dir}/{sequence_name}.log`
 
+#### GPU encoding (`--gpu`)
+
+With `--gpu`, Step 6 adds `-c:v ffv1_vulkan`, so RAWcooked encodes with FFmpeg's Vulkan FFV1 encoder on the GPU:
+
+```bash
+rawcooked -y --all -c:v ffv1_vulkan -s {attachment-size} --log-name '{rc_log_path}' '{source_folder_path}' -o '{mkv_path}'
+```
+
+Nothing else in the workflow changes. `--all` still runs the full reversibility check, and RAWcooked picks the check's decoders itself (its default after a GPU encode: the CPU and GPU decoding frames in parallel). `srw` deliberately does not pass `--decoder`; that default is the combination tested on the lab's Threadripper. If the GPU decoder fails on a frame, RAWcooked re-decodes that frame on the CPU and stops using the failing decoder (confirmed on a RAWcooked 26.11 snapshot in Dec 2026), so a GPU problem shows up as a slower check or a failed Step 6, never as a bad MKV that passes.
+
+The output MKV is the same lossless FFV1 as a CPU encode, so a GPU-encoded file decodes and verifies on any machine, GPU or not.
+
+**Requirements** (setup in [INSTALL_UBUNTU.md](INSTALL_UBUNTU.md#optional-gpu-encoding---gpu)):
+- MediaArea's `ffmpeg-ma` **9.1 or later**. RAWcooked finds it on its own and uses its libraries for GPU decoding. `ffmpeg-ma` 9.0.1 produced bad reversibility checks after GPU encodes on the Threadripper (RTX 3080 Ti); 9.1 fixed it.
+- A working Vulkan driver (NVIDIA's proprietary driver, or Mesa for AMD/Intel).
+- A RAWcooked license with **Hardware acceleration: Yes** (`rawcooked --show-license`). On macOS with Apple silicon, GPU use doesn't need the license option.
+
+`srw` checks that `ffmpeg-ma` is on `PATH` at startup (only when the step range includes Step 6), prints the encoder in the run banner, and logs the encoder and the `ffmpeg-ma` version in Step 0 and before Step 6. It does not check the version number itself; the reversibility check is the safety net.
+
+**Measured on the Threadripper (RTX 3080 Ti, RAWcooked 26.11, `ffmpeg-ma` 9.1), 3824×2560 RGB 10-bit DPX, 10,868 frames:** encode 1.49x realtime, reversibility check 1.68x, against roughly 0.5x for a CPU-only encode on the same machine. At these speeds storage becomes the limit: source and output were on the same local NVMe RAID. Stage deliveries on fast local storage before a `--gpu` run.
+
+**One GPU job at a time.** A single GPU encode keeps the card around 90% busy, so several `--gpu` jobs in parallel mostly share the same GPU rather than adding throughput. Run `--gpu` batches one after another, or run extra batches without `--gpu` on the CPU alongside.
+
 ### Step 7: Embed Metadata Tags
 Embeds custom Matroska tags from the XML file into the MKV using `mkvpropedit`:
 
@@ -224,7 +248,7 @@ Each sequence produces a detailed timestamped log at `{docs-dir}/{sequence_name}
 - On resumed runs, skipped steps pull their original timestamps from the log
 - If the tool is re-run after a failure, a `SCRIPT RESUMED` header is appended
 - A step bypassed via [`SKIP_STEPS`](#skipping-steps-skip_steps) writes a `>>> SKIPPED BY USER: Step N` marker instead, which the resume system also honors
-- The log's header banner records the `srw` version and release date (v1.5.0, October 2026)
+- The log's header banner records the `srw` version and release date (v1.6.0, December 2026)
 
 ### Example process summary block
 
@@ -352,6 +376,8 @@ Halt-on-first-invalid-file semantics and the full human-readable policy detail i
 
 **Practical workaround:** `srw`'s resume system handles intermittent failures automatically — just re-run. If a given machine reproduces this reliably, prefer a different machine for reversal-heavy work until upstream resolves it.
 
+**Update (Nov 2026):** not reproduced on the Threadripper with RAWcooked 26.11, which rewrote file reading, hashing and decoding. Full-length `--all` runs, CPU and `--gpu`, have passed there since.
+
 ### No live progress output during Step 3
 
 **Symptom:** Step 3 can appear to hang. MediaConch results are logged only after each batch of `--mediaconch-batch-size` files (default 2000) returns, so the terminal shows nothing between batches. On a 16mm sequence with roughly 37 MB frames (about 2 frames per second), the gap was around 17 minutes between updates.
@@ -444,7 +470,10 @@ attachment_size = 8000000                        # overrides the srw run default
 start_step = 3                                   # forwarded as --start-step to this batch's srw run
 end_step = 4                                      # forwarded as --end-step
 skip_preflight = true                            # forwarded as --skip-preflight
+gpu = true                                       # forwarded as --gpu (GPU encode in Step 6)
 ```
+
+With `gpu = true` on several entries, keep `--max-parallel` low: parallel GPU encodes share one card (see [GPU encoding](#gpu-encoding---gpu)).
 
 An optional `name` sets the label used for that job's log file and console output; if omitted, it's derived from `batch_dir`'s parent and basename (e.g. `/mnt/raid1/batch1` → `raid1_batch1`) — using the basename alone would collide whenever the same `batch1`/`batch2`/`batch3` naming repeats across multiple RAID volumes, which is the expected layout here. Names must be unique across the config; a collision (e.g. two entries both resolving to the same explicit `name`) is rejected before anything launches.
 

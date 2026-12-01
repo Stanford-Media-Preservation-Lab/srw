@@ -1,6 +1,6 @@
 # srw
 
-**SMPL RAWcooked Workflow** — v1.5.0 · October 2026
+**SMPL RAWcooked Workflow** — v1.6.0 · December 2026
 
 `srw` is a batch preservation transcoding tool for digitized motion picture film scans. It takes folders of DPX image sequences (with optional WAV audio) and packages them into lossless FFv1/Matroska (MKV) files for long-term preservation in an OAIS digital repository, with MD5 verification, MediaConch policy validation, embedded metadata tagging, an H.264 review derivative, and a MediaInfo technical metadata dump — all tracked through a resumable, timestamped per-sequence log. Runs on Ubuntu 24.04.
 
@@ -18,7 +18,7 @@ Each sequence folder under `--source-dir` is run through a Step 0 pre-flight che
 | 3 | MediaConch DPX Validation | Validates every `.dpx` against your DPX policy |
 | 4 | MediaConch WAV Validation | Validates any `.wav` against your WAV policy (skipped if picture-only) |
 | 5 | Manifest Generation | `{source}/{sequence}/{sequence}.md5` (embedded into the MKV by RAWcooked) |
-| 6 | RAWcooked Transcode | `{output-dir}/{sequence}.mkv` + `.log` |
+| 6 | RAWcooked Transcode | `{output-dir}/{sequence}.mkv` + `.log` (GPU encode with `--gpu`) |
 | 7 | Embed Metadata Tags | Tags MKV from `{docs-dir}/{sequence}.xml` via `mkvpropedit` |
 | 8 | Generate Review Derivative | `{output-dir}/{sequence}_rawcooked_review.mp4` |
 | 9 | MediaInfo Technical Metadata | `{docs-dir}/{sequence}_mediainfo.txt` (`mediainfo -f -i`, for QC/database use) |
@@ -57,6 +57,16 @@ srw run \
 ```
 
 See `srw run --help` for the full flag reference.
+
+### GPU encoding (`--gpu`)
+
+On a workstation with a supported GPU, add `--gpu` to encode Step 6 on the GPU (RAWcooked `-c:v ffv1_vulkan`) instead of the CPU:
+
+```bash
+./run_srw.py run --output-dir /mnt/threadripper_raid/MKV --gpu
+```
+
+It needs MediaArea's `ffmpeg-ma` 9.1 or later (installed alongside the system `ffmpeg`, not replacing it) and a RAWcooked license that includes hardware acceleration. The reversibility check still runs and still has to pass. Setup and tested numbers: [INSTALL_UBUNTU.md](INSTALL_UBUNTU.md#optional-gpu-encoding---gpu) and [MANUAL.md](MANUAL.md#gpu-encoding---gpu).
 
 ---
 
@@ -105,6 +115,7 @@ See [MANUAL.md](MANUAL.md) for the full workflow reference, directory layout, re
 - `mkvtoolnix` (`mkvpropedit`) — MKV metadata tagging
 - `ffmpeg` — H.264 review derivative generation
 - `mediainfo` — technical metadata dump for QC/database use
+- `ffmpeg-ma` 9.1+ — only for `--gpu` (MediaArea's FFmpeg build, with Vulkan)
 
 ```bash
 sudo apt install rawcooked mediaconch mkvtoolnix ffmpeg mediainfo

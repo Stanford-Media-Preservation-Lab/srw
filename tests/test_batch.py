@@ -8,7 +8,7 @@ validate it end-to-end against a real or synthetic set of batch directories.
 
 import pytest
 
-from srw.batch import load_batch_config, BatchJob
+from srw.batch import load_batch_config, BatchJob, _job_command
 
 
 def write_config(tmp_path, text):
@@ -125,3 +125,26 @@ attachment_size = 8000000
 """)
         jobs = load_batch_config(config_path)
         assert jobs[0].attachment_size == 8000000
+
+
+class TestGpuOption:
+    def test_gpu_defaults_false_and_adds_no_flag(self, tmp_path):
+        config_path = write_config(tmp_path, """
+[[batch]]
+batch_dir = "/mnt/raid1/batch1"
+output_dir = "/mnt/nvme_a/mkv"
+""")
+        job = load_batch_config(config_path)[0]
+        assert job.gpu is False
+        assert "--gpu" not in _job_command(job)
+
+    def test_gpu_true_is_forwarded(self, tmp_path):
+        config_path = write_config(tmp_path, """
+[[batch]]
+batch_dir = "/mnt/raid1/batch1"
+output_dir = "/mnt/nvme_a/mkv"
+gpu = true
+""")
+        job = load_batch_config(config_path)[0]
+        assert job.gpu is True
+        assert "--gpu" in _job_command(job)

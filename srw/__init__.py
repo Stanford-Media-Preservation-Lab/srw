@@ -1,6 +1,6 @@
 """
 srw — SMPL RAWcooked Workflow
-Stanford Media Preservation Lab -- v1.5.0, October 2026
+Stanford Media Preservation Lab -- v1.6.0, December 2026
 """
 
 from .cli import __release_date__, __version__, main

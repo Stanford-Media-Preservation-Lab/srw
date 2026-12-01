@@ -1,6 +1,6 @@
 # Installation — Ubuntu 24.04 LTS
 
-`srw` v1.5.0 · October 2026
+`srw` v1.6.0 · December 2026
 
 `srw` targets Ubuntu 24.04. Its dependencies (`rawcooked`, `mediaconch`, `mkvtoolnix`, `mediainfo`) are Linux tools without a supported macOS path, so this is currently the only supported platform.
 
@@ -36,6 +36,38 @@ mkvpropedit --version
 ffmpeg -version
 mediainfo --version
 ```
+
+---
+
+### Optional: GPU encoding (`--gpu`)
+
+Only for workstations that will run `srw run --gpu`. Skip this on CPU-only machines.
+
+1. **Install MediaArea's FFmpeg build** (same MediaArea repo as above). It installs as `ffmpeg-ma`, with its own `-ma` libraries, alongside the system `ffmpeg` without replacing it, so tools pinned to the system FFmpeg (e.g. `vdg`) are unaffected:
+
+   ```bash
+   sudo apt install ffmpeg-ma
+   ffmpeg-ma -version | head -1    # must be 9.1 or later
+   ```
+
+   **Version trap:** MediaArea's development snapshots are versioned by date (e.g. `20261004git-1`), and apt sorts those *above* release numbers like `9.1-1`. If a snapshot was ever installed, `apt upgrade` will never move to a release on its own. Install the release explicitly: `sudo apt install --allow-downgrades ffmpeg-ma=9.1-1` (check `apt-cache policy ffmpeg-ma` for the versions available).
+
+2. **Check the Vulkan driver** sees the GPU:
+
+   ```bash
+   sudo apt install vulkan-tools
+   vulkaninfo --summary    # the GPU should be listed with its driver (e.g. NVIDIA proprietary)
+   ```
+
+   A `llvmpipe` entry is Mesa's CPU-only fallback and is normal to see alongside the real GPU.
+
+3. **Check the RAWcooked license** includes the GPU option:
+
+   ```bash
+   rawcooked --show-license    # "Yes  Hardware acceleration"
+   ```
+
+4. **Test once** on a short sequence before production: `rawcooked -c:v ffv1_vulkan --all --show-stats <dpx_folder>` should end with "Reversibility was checked, no issue detected" and name the GPU in its stats.
 
 ---
 

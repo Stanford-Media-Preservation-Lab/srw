@@ -40,6 +40,8 @@ from srw.cli import (
     DISK_SPACE_HISTORICAL_PAD,
     preflight_check,
     tools_needed_for_range,
+    build_rawcooked_command,
+    describe_encoder,
 )
 
 
@@ -131,6 +133,12 @@ class TestArgParser:
         assert args.end_step == TOTAL_STEPS
         assert args.skip_preflight is False
         assert args.disk_space_margin is None
+        assert args.gpu is False
+
+    def test_gpu_flag(self):
+        parser = build_run_arg_parser()
+        args = parser.parse_args(["--output-dir", "/mnt/mkv", "--gpu"])
+        assert args.gpu is True
 
     def test_policy_paths_derive_from_mediaconch_dir(self):
         config = Config(
@@ -397,6 +405,47 @@ class TestToolsNeededForRange:
     def test_pure_python_steps_need_no_tools(self):
         assert tools_needed_for_range(1, 2) == []
         assert tools_needed_for_range(10, 10) == []
+
+    def test_gpu_adds_ffmpeg_ma_when_step_6_in_range(self):
+        tools = dict(tools_needed_for_range(1, TOTAL_STEPS, gpu=True))
+        assert tools["ffmpeg-ma"] == "ffmpeg-ma"
+        assert tools["rawcooked"] == "rawcooked"
+
+    def test_gpu_does_not_add_ffmpeg_ma_outside_step_6(self):
+        assert tools_needed_for_range(3, 4, gpu=True) == [("mediaconch", "mediaconch")]
+        assert dict(tools_needed_for_range(7, TOTAL_STEPS, gpu=True)).get("ffmpeg-ma") is None
+
+    def test_no_gpu_never_needs_ffmpeg_ma(self):
+        assert "ffmpeg-ma" not in dict(tools_needed_for_range(1, TOTAL_STEPS))
+
+
+# ---------------------------------------------------------------------------
+# build_rawcooked_command / describe_encoder (Step 6, --gpu)
+# ---------------------------------------------------------------------------
+
+class TestBuildRawcookedCommand:
+    ARGS = ("/src/seq1", "/out/seq1.mkv", "/out/seq1.mkv.log", 5000000)
+
+    def test_cpu_command_unchanged(self):
+        assert build_rawcooked_command(*self.ARGS) == (
+            "rawcooked -y --all -s 5000000 --log-name '/out/seq1.mkv.log' "
+            "'/src/seq1' -o '/out/seq1.mkv'"
+        )
+
+    def test_gpu_command_adds_vulkan_encoder(self):
+        assert build_rawcooked_command(*self.ARGS, gpu=True) == (
+            "rawcooked -y --all -c:v ffv1_vulkan -s 5000000 --log-name '/out/seq1.mkv.log' "
+            "'/src/seq1' -o '/out/seq1.mkv'"
+        )
+
+    def test_gpu_keeps_all_and_leaves_decoder_to_rawcooked(self):
+        cmd = build_rawcooked_command(*self.ARGS, gpu=True)
+        assert "--all" in cmd
+        assert "--decoder" not in cmd
+
+    def test_describe_encoder(self):
+        assert "GPU" in describe_encoder(True) and "ffv1_vulkan" in describe_encoder(True)
+        assert "CPU" in describe_encoder(False)
 
 
 # ---------------------------------------------------------------------------

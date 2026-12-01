@@ -1,7 +1,7 @@
 """
 srw.cli — core logic for the SMPL RAWcooked Workflow tool.
 
-Stanford Media Preservation Lab -- v1.5.0, October 2026
+Stanford Media Preservation Lab -- v1.6.0, December 2026
 DPX --> FFv1/MKV batch preservation transcoding, with MD5 verification,
 MediaConch policy validation, and a resumable ten-step per-sequence log.
 """
@@ -21,8 +21,8 @@ import io
 from dataclasses import dataclass
 from typing import Optional
 
-__version__ = "1.5.0"
-__release_date__ = "October 2026"
+__version__ = "1.6.0"
+__release_date__ = "December 2026"
 
 DEFAULT_ATTACHMENT_SIZE = 5_000_000  # 5 MB; RAWcooked's own default is 1 MB
 
@@ -121,6 +121,16 @@ STEP_DEPENDENCIES = {
     9: ("mediainfo", "mediainfo"),
 }
 
+# --gpu (Step 6): RAWcooked encodes with FFmpeg's Vulkan FFV1 encoder instead of
+# the CPU one. RAWcooked finds MediaArea's FFmpeg build (`ffmpeg-ma`, installed
+# alongside the distribution's ffmpeg, never replacing it) on its own and uses
+# its libraries for GPU decoding during the --all reversibility check as well.
+# Needs ffmpeg-ma 9.1 or later: 9.0.1's GPU path produced bad reversibility
+# checks on the Threadripper (RTX 3080 Ti) in Nov 2026, fixed in 9.1. Also needs
+# a RAWcooked license with the "Hardware acceleration" feature on Linux.
+GPU_VIDEO_ENCODER = "ffv1_vulkan"
+GPU_FFMPEG_DEPENDENCY = ("ffmpeg-ma", "ffmpeg-ma")
+
 # Title-case name + one-line description for each step, used only to build
 # `srw run --help`'s epilog -- kept separate from STEP_NAMES (the all-caps
 # banner text written into process logs, which must stay stable for the
@@ -133,7 +143,7 @@ _STEP_HELP_ROWS = [
     ("3", "MediaConch DPX Validation", "validates every .dpx against your DPX policy"),
     ("4", "MediaConch WAV Validation", "validates any .wav against your WAV policy (skipped if none)"),
     ("5", "Manifest Generation", "{source}/{sequence}/{sequence}.md5 (embedded into the MKV)"),
-    ("6", "RAWcooked Transcode", "{output-dir}/{sequence}.mkv + .log"),
+    ("6", "RAWcooked Transcode", "{output-dir}/{sequence}.mkv + .log (GPU encode with --gpu)"),
     ("7", "Embed Metadata Tags", "tags MKV from {docs-dir}/{sequence}.xml via mkvpropedit"),
     ("8", "Generate Review Derivative", "{output-dir}/{sequence}_rawcooked_review.mp4"),
     ("9", "MediaInfo Technical Metadata", "{docs-dir}/{sequence}_mediainfo.txt (mediainfo -f -i)"),
@@ -159,10 +169,12 @@ Examples:
   srw run --output-dir /media/smpl-5220r/A/MKV
   srw run --output-dir /media/smpl-5220r/A/MKV --start-step 3 --end-step 4
   srw run --output-dir /media/smpl-5220r/A/MKV --disk-space-margin 0.6
+  srw run --output-dir /mnt/threadripper_raid/MKV --gpu
 
 Required external tools: rawcooked, mediaconch, mkvtoolnix (mkvpropedit),
 ffmpeg, mediainfo -- see INSTALL_UBUNTU.md. Only the tools needed by the
-steps within --start-step/--end-step are checked.
+steps within --start-step/--end-step are checked. --gpu also needs MediaArea's
+ffmpeg-ma 9.1+ and a RAWcooked license with hardware acceleration.
 
 Full reference: MANUAL.md in https://github.com/Stanford-Media-Preservation-Lab/srw
 """
@@ -206,6 +218,8 @@ class Config:
     # None means "estimate from this deployment's own prior sequences" (see
     # estimate_disk_space_margin()); an explicit value always overrides that.
     disk_space_margin: Optional[float] = None
+    # Step 6 encodes on the GPU (-c:v ffv1_vulkan) instead of the CPU.
+    gpu: bool = False
 
 
 # Set per-sequence by process_sequence(); read by the step-tracking helpers below.
@@ -440,6 +454,9 @@ def preflight_check(source_folder_path, source_folder_name, config: Config):
 
     write_log(f"  DPX frames found: {len(dpx_files)}")
     write_log(f"  Audio present: {'YES' if has_audio else 'NO'} ({len(wav_files)} .wav file(s))")
+    if config.gpu:
+        write_log(f"  Step 6 encoder: {describe_encoder(True)}")
+        write_log(f"  {get_gpu_ffmpeg_version()}")
 
     gaps = detect_dpx_frame_gaps(dpx_files)
     if gaps:
@@ -589,6 +606,18 @@ def verify_md5(file_path, md5_path):
     except Exception as e:
         write_log(f"  [ERROR] {file_name}: {str(e)}")
         return False
+
+
+def build_rawcooked_command(source_folder_path, mkv_path, rc_log_path, attachment_size, gpu=False):
+    """Pure helper: the Step 6 shell command. With gpu=True, RAWcooked encodes
+    with FFmpeg's Vulkan FFV1 encoder; the --all reversibility check then picks
+    its decoders itself (RAWcooked's default, CPU + GPU together), which is the
+    combination tested on the Threadripper."""
+    encoder = f"-c:v {GPU_VIDEO_ENCODER} " if gpu else ""
+    return (
+        f"rawcooked -y --all {encoder}-s {attachment_size} --log-name '{rc_log_path}' "
+        f"'{source_folder_path}' -o '{mkv_path}'"
+    )
 
 
 def run_step_verbose(step_num, step_name, command, parse_rawcooked=False):
@@ -941,9 +970,8 @@ def process_sequence(source_folder_path, config: Config):
         return True
 
     # 6. RAWcooked Transcode
-    rc_cmd = (
-        f"rawcooked -y --all -s {config.attachment_size} --log-name '{rc_log_path}' "
-        f"'{source_folder_path}' -o '{mkv_path}'"
+    rc_cmd = build_rawcooked_command(
+        source_folder_path, mkv_path, rc_log_path, config.attachment_size, gpu=config.gpu
     )
 
     if 6 in SKIP_STEPS or is_step_skipped("Step 6"):
@@ -954,6 +982,8 @@ def process_sequence(source_folder_path, config: Config):
         step_log.append((6, "RAWCOOKED TRANSCODE", get_step_skip_timestamp(6), "skipped"))
     else:
         step6_already_done = is_step_complete("Step 6")
+        if not step6_already_done:
+            write_log(f"Step 6 encoder: {describe_encoder(config.gpu)}")
         if not run_step_verbose(6, "RAWCOOKED TRANSCODE", rc_cmd, parse_rawcooked=True):
             return "RAWcooked Encoding Error"
         step_log.append((6, "RAWCOOKED TRANSCODE", get_step_completion_timestamp(6), "completed"))
@@ -1152,6 +1182,15 @@ def add_run_arguments(parser):
         ),
     )
     parser.add_argument(
+        "--gpu", action="store_true",
+        help=(
+            "Step 6: encode on the GPU (RAWcooked -c:v ffv1_vulkan) instead of "
+            "the CPU. Needs MediaArea's ffmpeg-ma 9.1 or later and a RAWcooked "
+            "license with hardware acceleration. The reversibility check (--all) "
+            "is unchanged and still has to pass."
+        ),
+    )
+    parser.add_argument(
         "--disk-space-margin", type=float, default=None,
         help=(
             "Required free space on --output-dir, as an explicit multiple of "
@@ -1175,22 +1214,50 @@ def build_run_arg_parser():
     return add_run_arguments(parser)
 
 
-def tools_needed_for_range(start_step, end_step):
+def tools_needed_for_range(start_step, end_step, gpu=False):
     """Pure helper: which (tool, apt_package) pairs a given --start-step/--end-step
     range actually touches, so a narrow run (e.g. MediaConch validation only)
-    isn't blocked by tools it will never call."""
+    isn't blocked by tools it will never call. With gpu=True, a range that
+    includes Step 6 also needs MediaArea's ffmpeg-ma."""
     seen = {}
     for step in range(start_step, end_step + 1):
         if step in STEP_DEPENDENCIES:
             tool, pkg = STEP_DEPENDENCIES[step]
             seen[tool] = pkg
+    if gpu and start_step <= 6 <= end_step:
+        tool, pkg = GPU_FFMPEG_DEPENDENCY
+        seen[tool] = pkg
     return sorted(seen.items())
 
 
-def check_dependencies(start_step=1, end_step=TOTAL_STEPS):
+def get_gpu_ffmpeg_version():
+    """Best-effort one-line report of the installed ffmpeg-ma version, for the
+    Step 0 pre-flight log when --gpu is set (9.1 or later is required). Never
+    raises; srw does not parse or enforce the version itself -- the
+    reversibility check in Step 6 is what catches a bad GPU encode."""
+    tool = GPU_FFMPEG_DEPENDENCY[0]
+    if not shutil.which(tool):
+        return f"!!! WARNING: {tool} not found on PATH (needed for --gpu)"
+    try:
+        result = subprocess.run([tool, "-version"], capture_output=True, text=True, timeout=30)
+        first_line = result.stdout.splitlines()[0] if result.stdout else "(no output)"
+        return f"{tool}: {first_line} (9.1 or later required for --gpu)"
+    except Exception as e:
+        return f"!!! WARNING: could not run {tool} -version: {e}"
+
+
+def describe_encoder(gpu):
+    """Pure helper: one-line description of the Step 6 encoder, for the run
+    banner and the process log."""
+    if gpu:
+        return f"GPU (RAWcooked -c:v {GPU_VIDEO_ENCODER}, MediaArea ffmpeg-ma)"
+    return "CPU (RAWcooked default FFV1 encoder)"
+
+
+def check_dependencies(start_step=1, end_step=TOTAL_STEPS, gpu=False):
     """Verify external tools needed by the given step range are on PATH. Exits
     the process if any are missing."""
-    for tool, apt_package in tools_needed_for_range(start_step, end_step):
+    for tool, apt_package in tools_needed_for_range(start_step, end_step, gpu):
         if not shutil.which(tool):
             print(f"FATAL ERROR: {tool} not installed. Please run: sudo apt install {apt_package}")
             sys.exit(1)
@@ -1213,7 +1280,7 @@ def run_main(args):
     """Runs the single-directory-set workflow. `args` is a parsed argparse.Namespace
     with the attributes defined by add_run_arguments() (source_dir, output_dir, docs_dir,
     mediaconch_dir, dpx_policy, wav_policy, attachment_size, mediaconch_batch_size,
-    start_step, end_step, skip_preflight, disk_space_margin)."""
+    start_step, end_step, skip_preflight, disk_space_margin, gpu)."""
     if not (1 <= args.start_step <= TOTAL_STEPS) or not (1 <= args.end_step <= TOTAL_STEPS):
         print(f"FATAL ERROR: --start-step and --end-step must be between 1 and {TOTAL_STEPS}.")
         sys.exit(1)
@@ -1238,13 +1305,14 @@ def run_main(args):
         end_step=args.end_step,
         skip_preflight=args.skip_preflight,
         disk_space_margin=args.disk_space_margin,
+        gpu=args.gpu,
     )
 
     if not os.path.exists(config.docs_dir):
         os.makedirs(config.docs_dir)
     if not os.path.exists(config.mkv_out_dir):
         os.makedirs(config.mkv_out_dir, exist_ok=True)
-    check_dependencies(config.start_step, config.end_step)
+    check_dependencies(config.start_step, config.end_step, config.gpu)
 
     if not os.path.isdir(config.source_parent):
         print(f"FATAL ERROR: source directory not found: {config.source_parent}")
@@ -1262,6 +1330,7 @@ def run_main(args):
     print("=" * 60)
     print(f"Stanford Media Preservation Lab - srw v{__version__} ({__release_date__}) Workflow Active")
     print("Resumable Mode: Any failed step can be resumed")
+    print(f"Step 6 encoder: {describe_encoder(config.gpu)}")
     print("=" * 60)
     skip_warning = format_skip_steps_warning(SKIP_STEPS)
     if skip_warning:

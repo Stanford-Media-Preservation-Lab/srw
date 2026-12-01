@@ -38,6 +38,7 @@ class BatchJob:
     end_step: Optional[int] = None
     skip_preflight: bool = False
     disk_space_margin: Optional[float] = None
+    gpu: bool = False
 
 
 def _default_job_name(batch_dir, index):
@@ -92,6 +93,7 @@ def load_batch_config(config_path):
             end_step=entry.get("end_step"),
             skip_preflight=entry.get("skip_preflight", False),
             disk_space_margin=entry.get("disk_space_margin"),
+            gpu=entry.get("gpu", False),
         ))
 
     names = [job.name for job in jobs]
@@ -120,6 +122,8 @@ def _job_command(job: BatchJob):
         cmd += ["--skip-preflight"]
     if job.disk_space_margin is not None:
         cmd += ["--disk-space-margin", str(job.disk_space_margin)]
+    if job.gpu:
+        cmd += ["--gpu"]
     return cmd
 
 
@@ -160,7 +164,7 @@ Each [[batch]] entry needs at minimum batch_dir and output_dir. source_dir /
 docs_dir / mediaconch_dir default to {batch_dir}/Source, /Documents,
 /MediaConch -- override individually if a deployment's layout differs.
 Optional per-entry overrides: name, attachment_size, start_step, end_step,
-skip_preflight, disk_space_margin.
+skip_preflight, disk_space_margin, gpu (true = GPU encode in Step 6).
 
 No concurrency cap by default -- every configured batch launches at once
 unless --max-parallel limits it. The real per-machine ceiling for parallel
