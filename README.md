@@ -1,6 +1,6 @@
 # srw
 
-**SMPL RAWcooked Workflow** — v1.6.0 · December 2026
+**SMPL RAWcooked Workflow** — v1.6.1 · December 2026
 
 `srw` is a batch preservation transcoding tool for digitized motion picture film scans. It takes folders of DPX image sequences (with optional WAV audio) and packages them into lossless FFv1/Matroska (MKV) files for long-term preservation in an OAIS digital repository, with MD5 verification, MediaConch policy validation, embedded metadata tagging, an H.264 review derivative, and a MediaInfo technical metadata dump — all tracked through a resumable, timestamped per-sequence log. Runs on Ubuntu 24.04.
 
@@ -20,7 +20,7 @@ Each sequence folder under `--source-dir` is run through a Step 0 pre-flight che
 | 5 | Manifest Generation | `{source}/{sequence}/{sequence}.md5` (embedded into the MKV by RAWcooked) |
 | 6 | RAWcooked Transcode | `{output-dir}/{sequence}.mkv` + `.log` (GPU encode with `--gpu`) |
 | 7 | Embed Metadata Tags | Tags MKV from `{docs-dir}/{sequence}.xml` via `mkvpropedit` |
-| 8 | Generate Review Derivative | `{output-dir}/{sequence}_rawcooked_review.mp4` |
+| 8 | Generate Review Derivative | `{output-dir}/{sequence}_rawcooked_review.mp4` (GPU with `--gpu`) |
 | 9 | MediaInfo Technical Metadata | `{docs-dir}/{sequence}_mediainfo.txt` (`mediainfo -f -i`, for QC/database use) |
 | 10 | Final Deliverable Hashes | `.mkv.md5` and `.log.md5` |
 
@@ -60,7 +60,7 @@ See `srw run --help` for the full flag reference.
 
 ### GPU encoding (`--gpu`)
 
-On a workstation with a supported GPU, add `--gpu` to encode Step 6 on the GPU (RAWcooked `-c:v ffv1_vulkan`) instead of the CPU:
+On a workstation with a supported GPU, add `--gpu` to encode Step 6 on the GPU (RAWcooked `-c:v ffv1_vulkan`) instead of the CPU, and to make Step 8's review MP4 on the GPU as well:
 
 ```bash
 ./run_srw.py run --output-dir /mnt/threadripper_raid/MKV --gpu

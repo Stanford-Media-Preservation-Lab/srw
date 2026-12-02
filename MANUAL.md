@@ -2,7 +2,7 @@
 
 **SMPL RAWcooked Workflow** — Stanford Media Preservation Lab
 
-Version 1.6.0 · December 2026
+Version 1.6.1 · December 2026
 
 ---
 
@@ -193,7 +193,7 @@ With `--gpu`, Step 6 adds `-c:v ffv1_vulkan`, so RAWcooked encodes with FFmpeg's
 rawcooked -y --all -c:v ffv1_vulkan -s {attachment-size} --log-name '{rc_log_path}' '{source_folder_path}' -o '{mkv_path}'
 ```
 
-Nothing else in the workflow changes. `--all` still runs the full reversibility check, and RAWcooked picks the check's decoders itself (its default after a GPU encode: the CPU and GPU decoding frames in parallel). `srw` deliberately does not pass `--decoder`; that default is the combination tested on the lab's Threadripper. If the GPU decoder fails on a frame, RAWcooked re-decodes that frame on the CPU and stops using the failing decoder (confirmed on a RAWcooked 26.11 snapshot in Dec 2026), so a GPU problem shows up as a slower check or a failed Step 6, never as a bad MKV that passes.
+Step 8's review derivative also moves to the GPU (see [Step 8](#step-8-generate-review-derivative)). Nothing else in the workflow changes. `--all` still runs the full reversibility check, and RAWcooked picks the check's decoders itself (its default after a GPU encode: the CPU and GPU decoding frames in parallel). `srw` deliberately does not pass `--decoder`; that default is the combination tested on the lab's Threadripper. If the GPU decoder fails on a frame, RAWcooked re-decodes that frame on the CPU and stops using the failing decoder (confirmed on a RAWcooked 26.11 snapshot in Dec 2026), so a GPU problem shows up as a slower check or a failed Step 6, never as a bad MKV that passes.
 
 The output MKV is the same lossless FFV1 as a CPU encode, so a GPU-encoded file decodes and verifies on any machine, GPU or not.
 
@@ -217,11 +217,24 @@ mkvpropedit '{mkv_path}' --tags all:'{custom_xml}'
 - **Requires:** `{docs-dir}/{sequence_name}.xml`
 
 ### Step 8: Generate Review Derivative
-Creates an H.264/MP4 proxy for visual QC:
+Creates a 720p H.264/MP4 proxy for visual QC, made from the finished MKV:
 
 ```bash
-ffmpeg -i '{mkv_path}' -crf 18 -vf 'scale=-2:720' -pix_fmt yuv420p '{mp4_out}'
+ffmpeg -i '{mkv_path}' -crf 18 -vf 'scale=-2:720' -pix_fmt yuv420p -c:a aac -b:a 320k '{mp4_out}'
 ```
+
+Audio is AAC at 320 kb/s (since v1.6.1, previously FFmpeg's 128 kb/s default) so damaged optical soundtracks, with their whine and whistle artifacts, survive well enough to judge.
+
+With `--gpu`, Step 8 runs on the GPU instead, with MediaArea's `ffmpeg-ma` (Vulkan FFV1 decode, H.264 encode with `h264_vulkan`):
+
+```bash
+ffmpeg-ma -init_hw_device vulkan=vk -filter_hw_device vk -hwaccel vulkan -hwaccel_device vk -i '{mkv_path}' \
+  -vf 'scale=-2:720,format=nv12,hwupload' \
+  -c:v h264_vulkan -rc_mode cqp -qp 20 -tune hq -usage transcode -profile high \
+  -c:a aac -b:a 320k '{mp4_out}'
+```
+
+What limited this step was decoding the full-resolution FFV1 MKV, not the 720p encode: Ubuntu's FFmpeg 6.1 decodes 3824×2560 10-bit FFV1 at about 0.5x realtime on the Threadripper, while Vulkan decoding runs at about 2.6x. On an 8.5-minute 4K sequence that took Step 8 from 17 minutes to roughly 3.5. QP 20 looked the same as x264 CRF 18 for QC, at about twice the bitrate (around 18 Mb/s instead of 10).
 - **Output:** `{output-dir}/{sequence_name}_rawcooked_review.mp4`
 
 ### Step 9: MediaInfo Technical Metadata
@@ -248,7 +261,7 @@ Each sequence produces a detailed timestamped log at `{docs-dir}/{sequence_name}
 - On resumed runs, skipped steps pull their original timestamps from the log
 - If the tool is re-run after a failure, a `SCRIPT RESUMED` header is appended
 - A step bypassed via [`SKIP_STEPS`](#skipping-steps-skip_steps) writes a `>>> SKIPPED BY USER: Step N` marker instead, which the resume system also honors
-- The log's header banner records the `srw` version and release date (v1.6.0, December 2026)
+- The log's header banner records the `srw` version and release date (v1.6.1, December 2026)
 
 ### Example process summary block
 

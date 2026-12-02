@@ -42,6 +42,8 @@ from srw.cli import (
     tools_needed_for_range,
     build_rawcooked_command,
     describe_encoder,
+    build_review_derivative_command,
+    describe_review_encoder,
 )
 
 
@@ -411,9 +413,12 @@ class TestToolsNeededForRange:
         assert tools["ffmpeg-ma"] == "ffmpeg-ma"
         assert tools["rawcooked"] == "rawcooked"
 
-    def test_gpu_does_not_add_ffmpeg_ma_outside_step_6(self):
+    def test_gpu_does_not_add_ffmpeg_ma_outside_steps_6_and_8(self):
         assert tools_needed_for_range(3, 4, gpu=True) == [("mediaconch", "mediaconch")]
-        assert dict(tools_needed_for_range(7, TOTAL_STEPS, gpu=True)).get("ffmpeg-ma") is None
+        assert dict(tools_needed_for_range(9, TOTAL_STEPS, gpu=True)).get("ffmpeg-ma") is None
+
+    def test_gpu_step_8_alone_needs_ffmpeg_ma(self):
+        assert dict(tools_needed_for_range(8, 8, gpu=True))["ffmpeg-ma"] == "ffmpeg-ma"
 
     def test_no_gpu_never_needs_ffmpeg_ma(self):
         assert "ffmpeg-ma" not in dict(tools_needed_for_range(1, TOTAL_STEPS))
@@ -442,6 +447,25 @@ class TestBuildRawcookedCommand:
         cmd = build_rawcooked_command(*self.ARGS, gpu=True)
         assert "--all" in cmd
         assert "--decoder" not in cmd
+
+    def test_cpu_review_command(self):
+        assert build_review_derivative_command("/out/a.mkv", "/out/a.mp4") == (
+            "ffmpeg -i '/out/a.mkv' -crf 18 -vf 'scale=-2:720' -pix_fmt yuv420p "
+            "-c:a aac -b:a 320k '/out/a.mp4'"
+        )
+
+    def test_gpu_review_command(self):
+        cmd = build_review_derivative_command("/out/a.mkv", "/out/a.mp4", gpu=True)
+        assert cmd.startswith("ffmpeg-ma ")
+        assert "-hwaccel vulkan" in cmd
+        assert "scale=-2:720,format=nv12,hwupload" in cmd
+        assert "-c:v h264_vulkan -rc_mode cqp -qp 20" in cmd
+        assert "-b:a 320k" in cmd
+        assert cmd.endswith("'/out/a.mp4'")
+
+    def test_describe_review_encoder(self):
+        assert "h264_vulkan" in describe_review_encoder(True)
+        assert "libx264" in describe_review_encoder(False)
 
     def test_describe_encoder(self):
         assert "GPU" in describe_encoder(True) and "ffv1_vulkan" in describe_encoder(True)

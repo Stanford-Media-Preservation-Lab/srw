@@ -1,7 +1,7 @@
 """
 srw.cli — core logic for the SMPL RAWcooked Workflow tool.
 
-Stanford Media Preservation Lab -- v1.6.0, December 2026
+Stanford Media Preservation Lab -- v1.6.1, December 2026
 DPX --> FFv1/MKV batch preservation transcoding, with MD5 verification,
 MediaConch policy validation, and a resumable ten-step per-sequence log.
 """
@@ -21,7 +21,7 @@ import io
 from dataclasses import dataclass
 from typing import Optional
 
-__version__ = "1.6.0"
+__version__ = "1.6.1"
 __release_date__ = "December 2026"
 
 DEFAULT_ATTACHMENT_SIZE = 5_000_000  # 5 MB; RAWcooked's own default is 1 MB
@@ -131,6 +131,17 @@ STEP_DEPENDENCIES = {
 GPU_VIDEO_ENCODER = "ffv1_vulkan"
 GPU_FFMPEG_DEPENDENCY = ("ffmpeg-ma", "ffmpeg-ma")
 
+# Step 8 review derivative. With --gpu, ffmpeg-ma decodes the FFV1 MKV on the
+# GPU (Vulkan) and encodes H.264 on the GPU (h264_vulkan). Measured on the
+# Threadripper, Dec 2026: Ubuntu's FFmpeg 6.1 decodes 3824x2560 10-bit FFV1 at
+# ~0.5x realtime, which is what limited Step 8 (scaling and x264 at 720p cost
+# almost nothing); Vulkan decode + h264_vulkan ran at ~2.6x. QP 20 looked the
+# same as x264 CRF 18 for QC at about twice the bitrate (~18 vs ~10 Mb/s), which
+# Michael accepted. AAC at 320k on both paths, for damaged optical soundtracks
+# (whine/whistle artifacts survive better than at 128k).
+REVIEW_AUDIO_BITRATE = "320k"
+GPU_REVIEW_QP = 20
+
 # Title-case name + one-line description for each step, used only to build
 # `srw run --help`'s epilog -- kept separate from STEP_NAMES (the all-caps
 # banner text written into process logs, which must stay stable for the
@@ -145,7 +156,7 @@ _STEP_HELP_ROWS = [
     ("5", "Manifest Generation", "{source}/{sequence}/{sequence}.md5 (embedded into the MKV)"),
     ("6", "RAWcooked Transcode", "{output-dir}/{sequence}.mkv + .log (GPU encode with --gpu)"),
     ("7", "Embed Metadata Tags", "tags MKV from {docs-dir}/{sequence}.xml via mkvpropedit"),
-    ("8", "Generate Review Derivative", "{output-dir}/{sequence}_rawcooked_review.mp4"),
+    ("8", "Generate Review Derivative", "{output-dir}/{sequence}_rawcooked_review.mp4 (GPU with --gpu)"),
     ("9", "MediaInfo Technical Metadata", "{docs-dir}/{sequence}_mediainfo.txt (mediainfo -f -i)"),
     ("10", "Final Deliverable Hashes", ".mkv.md5 and .log.md5"),
 ]
@@ -620,6 +631,25 @@ def build_rawcooked_command(source_folder_path, mkv_path, rc_log_path, attachmen
     )
 
 
+def build_review_derivative_command(mkv_path, mp4_out, gpu=False):
+    """Pure helper: the Step 8 shell command (720p H.264/AAC review MP4 made
+    from the finished MKV). gpu=False is the original x264 CRF 18 command plus
+    a 320k AAC audio bitrate; gpu=True decodes and encodes on the GPU with
+    ffmpeg-ma (see GPU_REVIEW_QP)."""
+    if gpu:
+        return (
+            f"{GPU_FFMPEG_DEPENDENCY[0]} -init_hw_device vulkan=vk -filter_hw_device vk "
+            f"-hwaccel vulkan -hwaccel_device vk -i '{mkv_path}' "
+            f"-vf 'scale=-2:720,format=nv12,hwupload' "
+            f"-c:v h264_vulkan -rc_mode cqp -qp {GPU_REVIEW_QP} -tune hq -usage transcode -profile high "
+            f"-c:a aac -b:a {REVIEW_AUDIO_BITRATE} '{mp4_out}'"
+        )
+    return (
+        f"ffmpeg -i '{mkv_path}' -crf 18 -vf 'scale=-2:720' -pix_fmt yuv420p "
+        f"-c:a aac -b:a {REVIEW_AUDIO_BITRATE} '{mp4_out}'"
+    )
+
+
 def run_step_verbose(step_num, step_name, command, parse_rawcooked=False):
     """Run a command with verbose output, checking if already complete first."""
     marker = f"Step {step_num}"
@@ -1028,7 +1058,10 @@ def process_sequence(source_folder_path, config: Config):
             write_log("Step 8 (Review Derivative) previously skipped. Skipping...")
         step_log.append((8, "GENERATE REVIEW DERIVATIVE", get_step_skip_timestamp(8), "skipped"))
     else:
-        if not run_step_verbose(8, "GENERATE REVIEW DERIVATIVE", f"ffmpeg -i '{mkv_path}' -crf 18 -vf 'scale=-2:720' -pix_fmt yuv420p '{mp4_out}'"):
+        if not is_step_complete("Step 8"):
+            write_log(f"Step 8 encoder: {describe_review_encoder(config.gpu)}")
+        review_cmd = build_review_derivative_command(mkv_path, mp4_out, gpu=config.gpu)
+        if not run_step_verbose(8, "GENERATE REVIEW DERIVATIVE", review_cmd):
             return "FFmpeg Derivative Error"
         step_log.append((8, "GENERATE REVIEW DERIVATIVE", get_step_completion_timestamp(8), "completed"))
     write_log("")
@@ -1185,9 +1218,10 @@ def add_run_arguments(parser):
         "--gpu", action="store_true",
         help=(
             "Step 6: encode on the GPU (RAWcooked -c:v ffv1_vulkan) instead of "
-            "the CPU. Needs MediaArea's ffmpeg-ma 9.1 or later and a RAWcooked "
-            "license with hardware acceleration. The reversibility check (--all) "
-            "is unchanged and still has to pass."
+            "the CPU; Step 8: make the review MP4 on the GPU too (ffmpeg-ma "
+            "Vulkan decode + h264_vulkan). Needs MediaArea's ffmpeg-ma 9.1 or "
+            "later and a RAWcooked license with hardware acceleration. The "
+            "reversibility check (--all) is unchanged and still has to pass."
         ),
     )
     parser.add_argument(
@@ -1218,13 +1252,13 @@ def tools_needed_for_range(start_step, end_step, gpu=False):
     """Pure helper: which (tool, apt_package) pairs a given --start-step/--end-step
     range actually touches, so a narrow run (e.g. MediaConch validation only)
     isn't blocked by tools it will never call. With gpu=True, a range that
-    includes Step 6 also needs MediaArea's ffmpeg-ma."""
+    includes Step 6 or Step 8 also needs MediaArea's ffmpeg-ma."""
     seen = {}
     for step in range(start_step, end_step + 1):
         if step in STEP_DEPENDENCIES:
             tool, pkg = STEP_DEPENDENCIES[step]
             seen[tool] = pkg
-    if gpu and start_step <= 6 <= end_step:
+    if gpu and (start_step <= 6 <= end_step or start_step <= 8 <= end_step):
         tool, pkg = GPU_FFMPEG_DEPENDENCY
         seen[tool] = pkg
     return sorted(seen.items())
@@ -1252,6 +1286,13 @@ def describe_encoder(gpu):
     if gpu:
         return f"GPU (RAWcooked -c:v {GPU_VIDEO_ENCODER}, MediaArea ffmpeg-ma)"
     return "CPU (RAWcooked default FFV1 encoder)"
+
+
+def describe_review_encoder(gpu):
+    """Pure helper: one-line description of the Step 8 review encoder."""
+    if gpu:
+        return f"GPU (ffmpeg-ma Vulkan decode + h264_vulkan QP {GPU_REVIEW_QP}, AAC {REVIEW_AUDIO_BITRATE})"
+    return f"CPU (ffmpeg libx264 CRF 18, AAC {REVIEW_AUDIO_BITRATE})"
 
 
 def check_dependencies(start_step=1, end_step=TOTAL_STEPS, gpu=False):
@@ -1331,6 +1372,7 @@ def run_main(args):
     print(f"Stanford Media Preservation Lab - srw v{__version__} ({__release_date__}) Workflow Active")
     print("Resumable Mode: Any failed step can be resumed")
     print(f"Step 6 encoder: {describe_encoder(config.gpu)}")
+    print(f"Step 8 encoder: {describe_review_encoder(config.gpu)}")
     print("=" * 60)
     skip_warning = format_skip_steps_warning(SKIP_STEPS)
     if skip_warning:
