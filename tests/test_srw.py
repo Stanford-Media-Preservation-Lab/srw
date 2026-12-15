@@ -448,6 +448,25 @@ class TestOneFilePerCallDefault:
         assert "WARNING: --mediaconch-batch-size is above 1" in log.read_text()
 
 
+class TestDefaultMediaconchWorkers:
+    def test_half_the_threads(self, monkeypatch):
+        monkeypatch.setattr(cli.os, "sched_getaffinity", lambda pid: set(range(96)), raising=False)
+        assert cli.default_mediaconch_workers() == 48
+
+    def test_threadripper(self, monkeypatch):
+        monkeypatch.setattr(cli.os, "sched_getaffinity", lambda pid: set(range(32)), raising=False)
+        assert cli.default_mediaconch_workers() == 16
+
+    def test_never_below_one(self, monkeypatch):
+        monkeypatch.setattr(cli.os, "sched_getaffinity", lambda pid: {0}, raising=False)
+        assert cli.default_mediaconch_workers() == 1
+
+    def test_falls_back_to_cpu_count(self, monkeypatch):
+        monkeypatch.delattr(cli.os, "sched_getaffinity", raising=False)
+        monkeypatch.setattr(cli.os, "cpu_count", lambda: 8)
+        assert cli.default_mediaconch_workers() == 4
+
+
 class TestFormatValidationProgress:
     def test_basic_line(self):
         line = cli.format_validation_progress(1200, 12183, 300)

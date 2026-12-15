@@ -47,7 +47,7 @@ project-directory/
 | `--dpx-policy` | `<mediaconch-dir>/DPX_SMPTE-CORE.xml` | DPX MediaConch policy path |
 | `--wav-policy` | `<mediaconch-dir>/WAV_policy.xml` | WAV MediaConch policy path |
 | `--attachment-size` | `5000000` (5 MB) | RAWcooked attachment size limit in bytes, passed as `-s` |
-| `--mediaconch-workers` | `16` | MediaConch processes run in parallel in steps 3–4; `1` = one at a time (see [Step 3](#step-3-mediaconch-dpx-validation)) |
+| `--mediaconch-workers` | half the CPU threads | MediaConch processes run in parallel in steps 3–4 (48 on the Xeon, 16 on the Threadripper); `1` = one at a time (see [Step 3](#step-3-mediaconch-dpx-validation)) |
 | `--mediaconch-batch-size` | `1` | Files per MediaConch invocation (steps 3–4). **Keep at 1**: MediaConch's multi-file output is wrong (see [Known issues](#mediaconch-multi-file-results-copy-the-first-files-outcome)) |
 | `--start-step` | `1` | Skip steps before this one, treating them as already complete (see [below](#running-a-specific-step-range-start-step--end-step)) |
 | `--end-step` | `10` | Stop after this step instead of continuing to the end (see [below](#running-a-specific-step-range-start-step--end-step)) |
@@ -156,13 +156,26 @@ Verifies each source file against its sidecar `.md5` checksum file. Halts immedi
 ### Step 3: MediaConch DPX Validation
 Validates every `.dpx` file against the DPX policy. Checks format, magic number, bit depth, endianness, compression, color space, and the SMPTE ST 268 header fields (see [DPX policy](#dpx-policy) for exactly what the lab policy covers). Halts on first invalid file (in original sorted order) and logs its full policy output.
 
-Each file is validated by its own `mediaconch` call (`--mediaconch-batch-size 1`), with 16 calls running at once (`--mediaconch-workers`). MediaConch spends about 0.5 s per DPX frame mostly waiting, with almost no CPU or disk activity, so a single process takes about 1 h 45 min for 12,000 frames on any machine; parallel processes overlap that waiting. Results are still handled strictly in the original file order, so the first invalid file reported is the same one a sequential run would find. When it is found, queued calls are cancelled, that file is re-run on its own to log MediaConch's full policy detail, and the step halts.
+Each file is validated by its own `mediaconch` call (`--mediaconch-batch-size 1`), with many calls running at once (`--mediaconch-workers`, default half the machine's CPU threads). MediaConch spends about 0.5 s per DPX frame mostly waiting, with almost no CPU or disk activity, so a single process takes about 1 h 45 min for 12,000 frames on any machine; parallel processes overlap that waiting. Results are still handled strictly in the original file order, so the first invalid file reported is the same one a sequential run would find. When it is found, queued calls are cancelled, that file is re-run on its own to log MediaConch's full policy detail, and the step halts.
 
 One file per call is required for correct results, not just for speed: with several files in one call, MediaConch reports every file's overall result as the first file's. See [MediaConch multi-file results](#mediaconch-multi-file-results-copy-the-first-files-outcome).
 
 A progress line is logged every 250 files, for example `Progress: 1,250 of 12,183 files (10.3%), 22.4 files/s, about 8 min remaining`.
 
-**Choosing `--mediaconch-workers`.** The processes are nearly idle, so the default of 16 is safe on both workstations. On the Xeon (96 threads), 24–32 may be faster still; try it on a real sequence and compare the files/s in the progress line. With `srw batch`, every job runs its own pool, so three batches at the default run 48 `mediaconch` processes; set `mediaconch_workers` per entry to lower it.
+**Measured speed.** The Xeon (96 threads), 12,183 frames of 3824×2560 10-bit DPX read from the 4-drive RAID 0 staging volume, December 2026:
+
+| `--mediaconch-workers` | Files/s | Step 3 time |
+|---|---|---|
+| v1.6.1 (2000 files per call, one process) | 1.9 | 1 h 47 min |
+| 16 | 19.6 | 10 min 20 s (file cache partly warm) |
+| 32 | 36.4 | 5 min 35 s |
+| 48 (the Xeon's default) | 51.0 | 4 min 00 s |
+
+Speed rises almost in step with the number of workers. CPU use stayed around 20–30% per thread at 48 workers, and memory use didn't change.
+
+**Choosing `--mediaconch-workers`.** The default, half the CPU threads, gives 48 on the Xeon and 16 on the Threadripper; use the flag to override it. Each `mediaconch` process is mostly waiting, so more workers cost little, but beyond about 48 the gains are small (32 → 48 saved about 1½ minutes on a 12,000-frame reel).
+
+**When several batches run at once, lower it per batch.** Every `srw run` has its own pool of workers, so three batches validating at the same time on the Xeon would run 3 × 48 = 144 `mediaconch` processes. In `srw batch`, set `mediaconch_workers` on each `[[batch]]` entry (for example `mediaconch_workers = 16` for three batches); for separate terminals, pass `--mediaconch-workers 16` to each `run_srw.py run`. Roughly, divide the default by the number of batches you run together.
 
 ### Step 4: MediaConch WAV Validation
 Validates any `.wav` files against the WAV policy (same mechanism as step 3, though it rarely matters here since sequences typically have only one or a few WAV files). If no WAV files are found, logs "No .wav files found (picture only)" and marks the step complete. Halts on invalid audio.
@@ -378,7 +391,7 @@ An early version ran `mediaconch` once per DPX file through a `HOME=$(mktemp -d)
 v1.7.0 goes back to one file per call, for two reasons found while measuring Step 3:
 
 1. **Correctness.** MediaConch's multi-file output copies the first file's overall outcome to every file in the call (see [Known issues](#mediaconch-multi-file-results-copy-the-first-files-outcome)). With 2000 files per call, v1.2.0–v1.6.1 effectively checked only the first frame of each batch.
-2. **Speed.** Each file costs MediaConch about 0.5 s, almost all of it waiting rather than working (16 frames: 8.3 s elapsed, 0.3 s of CPU). Batching saved only process start-up time, about 0.2 s per file. Running 16 single-file calls at once overlaps the waiting: in testing, 16 frames took 0.7 s instead of 8.5 s.
+2. **Speed.** Each file costs MediaConch about 0.5 s, almost all of it waiting rather than working (16 frames: 8.3 s elapsed, 0.3 s of CPU). Batching saved only process start-up time, about 0.2 s per file. Running single-file calls in parallel overlaps the waiting: on the Xeon, Step 3 for a 12,183-frame reel went from 1 h 47 min to 4 min with 48 workers (see [Step 3](#step-3-mediaconch-dpx-validation)).
 
 The shell-free design from v1.2.0 stays: each call gets its own temporary `HOME` (so MediaConch doesn't reuse cached results, and concurrent jobs don't collide), created and removed in Python. Calls run from a thread pool with a bounded queue, and results are consumed in file order, so the halt-at-first-invalid-file behavior and the logged policy detail are the same as before.
 
@@ -503,7 +516,7 @@ start_step = 3                                   # forwarded as --start-step to 
 end_step = 4                                      # forwarded as --end-step
 skip_preflight = true                            # forwarded as --skip-preflight
 gpu = true                                       # forwarded as --gpu (GPU encode in Steps 6 and 8)
-mediaconch_workers = 8                           # forwarded as --mediaconch-workers
+mediaconch_workers = 16                          # forwarded as --mediaconch-workers; lower it when several batches validate at once
 ```
 
 With `gpu = true` on several entries, keep `--max-parallel` low: parallel GPU encodes share one card (see [GPU encoding](#gpu-encoding---gpu)).

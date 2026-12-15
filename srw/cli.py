@@ -47,10 +47,26 @@ DEFAULT_ATTACHMENT_SIZE = 5_000_000  # 5 MB; RAWcooked's own default is 1 MB
 # Separate processes overlap that waiting almost perfectly.
 DEFAULT_MEDIACONCH_BATCH_SIZE = 1
 
-# Parallel mediaconch processes. They're nearly idle (startup ~0.2 s CPU
-# each), so this can be generous; 16 brings ~12,000 frames from ~1h47m to
-# roughly 9 min. --mediaconch-workers 1 restores one-at-a-time.
-DEFAULT_MEDIACONCH_WORKERS = 16
+# Parallel mediaconch processes: half the CPU threads available to srw
+# (48 on the Xeon's 96 threads, 16 on the Threadripper's 32). The processes
+# are nearly idle (startup ~0.2 s CPU each), and throughput scales almost
+# linearly. Measured on the Xeon, 12,183 frames of 3824x2560 10-bit DPX on
+# the 4-drive RAID 0, cold cache except where noted (Dec 2026):
+#   v1.6.1 (2000 per call, 1 process)  1.9 files/s  1h47m
+#   16 workers (warm cache)           19.6 files/s  10m20s
+#   32 workers                        36.4 files/s   5m35s
+#   48 workers                        51.0 files/s   4m00s
+# --mediaconch-workers overrides it; 1 restores one-at-a-time. Under
+# `srw batch` every job runs its own pool, so lower it per entry there.
+def default_mediaconch_workers():
+    try:
+        threads = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        threads = os.cpu_count() or 2
+    return max(1, threads // 2)
+
+
+DEFAULT_MEDIACONCH_WORKERS = default_mediaconch_workers()
 
 # Steps 3-4 log a progress line every this many files.
 MEDIACONCH_PROGRESS_EVERY = 250
@@ -1298,7 +1314,8 @@ def add_run_arguments(parser):
     )
     parser.add_argument(
         "--mediaconch-workers", type=int, default=DEFAULT_MEDIACONCH_WORKERS,
-        help=f"MediaConch processes run in parallel in Steps 3-4; 1 = one at a time (default: {DEFAULT_MEDIACONCH_WORKERS})",
+        help=(f"MediaConch processes run in parallel in Steps 3-4; 1 = one at a time "
+              f"(default: half the CPU threads, {DEFAULT_MEDIACONCH_WORKERS} on this machine)"),
     )
     parser.add_argument(
         "--start-step", type=int, default=1,
