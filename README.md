@@ -1,6 +1,6 @@
 # srw
 
-**SMPL RAWcooked Workflow** — v1.6.1 · December 2026
+**SMPL RAWcooked Workflow** — v1.7.0 · December 2026
 
 `srw` is a batch preservation transcoding tool for digitized motion picture film scans. It takes folders of DPX image sequences (with optional WAV audio) and packages them into lossless FFv1/Matroska (MKV) files for long-term preservation in an OAIS digital repository, with MD5 verification, MediaConch policy validation, embedded metadata tagging, an H.264 review derivative, and a MediaInfo technical metadata dump — all tracked through a resumable, timestamped per-sequence log. Runs on Ubuntu 24.04.
 
@@ -15,7 +15,7 @@ Each sequence folder under `--source-dir` is run through a Step 0 pre-flight che
 | 0 | Pre-flight Check | Audio Y/N, DPX frame-gap scan, sidecar `.md5` coverage (report only); halts on missing metadata XML, missing MediaConch policy, or insufficient disk space on `--output-dir` |
 | 1 | Inventory Generation | `{docs-dir}/{sequence}_inventory.csv` |
 | 2 | Checksum Verification | Verifies sidecar `.md5` files, relocates them out of the source folder |
-| 3 | MediaConch DPX Validation | Validates every `.dpx` against your DPX policy |
+| 3 | MediaConch DPX Validation | Validates every `.dpx` against your DPX policy (one file per `mediaconch` call, 16 in parallel, with a progress line) |
 | 4 | MediaConch WAV Validation | Validates any `.wav` against your WAV policy (skipped if picture-only) |
 | 5 | Manifest Generation | `{source}/{sequence}/{sequence}.md5` (embedded into the MKV by RAWcooked) |
 | 6 | RAWcooked Transcode | `{output-dir}/{sequence}.mkv` + `.log` (GPU encode with `--gpu`) |
@@ -57,6 +57,10 @@ srw run \
 ```
 
 See `srw run --help` for the full flag reference.
+
+### MediaConch validation speed (`--mediaconch-workers`)
+
+Steps 3–4 run 16 `mediaconch` processes at once, one file each (`--mediaconch-workers`, default 16). MediaConch spends about 0.5 s per DPX frame mostly waiting, so this takes Step 3 from about 1 h 45 min to roughly 10 min for 12,000 frames. One file per call is also needed for correct results: MediaConch's multi-file output reports every file's overall result as the first file's, so v1.2.0–v1.6.1 effectively checked only the first frame of each 2000-frame batch. Details: [MANUAL.md](MANUAL.md#mediaconch-multi-file-results-copy-the-first-files-outcome).
 
 ### GPU encoding (`--gpu`)
 

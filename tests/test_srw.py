@@ -15,6 +15,7 @@ import types
 import pytest
 
 import os
+import time
 
 import srw.cli as cli
 from srw.cli import (
@@ -131,11 +132,17 @@ class TestArgParser:
         assert args.wav_policy is None
         assert args.attachment_size == DEFAULT_ATTACHMENT_SIZE
         assert args.mediaconch_batch_size == DEFAULT_MEDIACONCH_BATCH_SIZE
+        assert args.mediaconch_workers == cli.DEFAULT_MEDIACONCH_WORKERS
         assert args.start_step == 1
         assert args.end_step == TOTAL_STEPS
         assert args.skip_preflight is False
         assert args.disk_space_margin is None
         assert args.gpu is False
+
+    def test_mediaconch_workers_flag(self):
+        parser = build_run_arg_parser()
+        args = parser.parse_args(["--output-dir", "/mnt/mkv", "--mediaconch-workers", "1"])
+        assert args.mediaconch_workers == 1
 
     def test_gpu_flag(self):
         parser = build_run_arg_parser()
@@ -155,6 +162,7 @@ class TestArgParser:
         assert config.dpx_policy == "MyPolicies/DPX_SMPTE-CORE.xml"
         assert config.wav_policy == "MyPolicies/WAV_policy.xml"
         assert config.mediaconch_batch_size == DEFAULT_MEDIACONCH_BATCH_SIZE
+        assert config.mediaconch_workers == cli.DEFAULT_MEDIACONCH_WORKERS
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +270,199 @@ class TestValidateFilesAgainstPolicy:
         # invalid and process_sequence halts) should not have triggered a
         # mediaconch call for later batches.
         assert len(calls) == 1
+
+
+class TestParallelValidation:
+    """workers > 1: several mediaconch calls at once, results still in file order."""
+
+    def _fake_run_factory(self, calls, fail_substring=None, delay_for=None):
+        import threading
+        lock = threading.Lock()
+
+        def fake_run(args, capture_output, text, env):
+            files_arg = args[4:]
+            if delay_for:
+                time.sleep(delay_for(files_arg))
+            with lock:
+                calls.append(list(files_arg))
+            rows = ["filename,overall"]
+            for f in files_arg:
+                status = "fail" if fail_substring and fail_substring in f else "pass"
+                rows.append(f"{f},{status}")
+            return FakeCompletedProcess(stdout="\n".join(rows))
+        return fake_run
+
+    def test_results_in_original_order_even_when_later_batches_finish_first(self, monkeypatch):
+        calls = []
+        # First batch is slowest, so later batches complete before it.
+        delay = lambda chunk: 0.2 if chunk[0].endswith("000.dpx") else 0.0
+        monkeypatch.setattr(cli.subprocess, "run", self._fake_run_factory(calls, delay_for=delay))
+
+        files = [f"/seq/frame{i:03d}.dpx" for i in range(20)]
+        results = list(validate_files_against_policy(files, "/policy.xml", batch_size=4, workers=4))
+
+        assert [f for f, _ in results] == files
+        assert all(ok for _, ok in results)
+        assert len(calls) == 5
+        assert calls[0][0] != "/seq/frame000.dpx"  # proves batches really overlapped
+
+    def test_first_failure_matches_sequential_result(self, monkeypatch):
+        files = [f"/seq/frame{i:03d}.dpx" for i in range(30)]
+        files[17] = "/seq/bad017.dpx"
+        files[25] = "/seq/bad025.dpx"
+
+        def first_failure(workers):
+            calls = []
+            monkeypatch.setattr(cli.subprocess, "run", self._fake_run_factory(calls, fail_substring="bad"))
+            for f, ok in validate_files_against_policy(files, "/policy.xml", batch_size=3, workers=workers):
+                if not ok:
+                    return f
+            return None
+
+        assert first_failure(1) == first_failure(6) == "/seq/bad017.dpx"
+
+    def test_stopping_early_does_not_run_every_batch(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(cli.subprocess, "run", self._fake_run_factory(calls, delay_for=lambda c: 0.02))
+
+        files = [f"/seq/frame{i:03d}.dpx" for i in range(200)]
+        gen = validate_files_against_policy(files, "/policy.xml", batch_size=2, workers=2)
+        next(gen)
+        gen.close()
+        time.sleep(0.2)  # let any batch that was already running finish
+
+        # Only the bounded look-ahead (2 x workers) can have been started, not all 100 batches.
+        assert len(calls) <= 4
+
+    def test_workers_actually_run_concurrently(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(cli.subprocess, "run", self._fake_run_factory(calls, delay_for=lambda c: 0.2))
+
+        files = [f"/seq/frame{i:03d}.dpx" for i in range(8)]
+        start = time.monotonic()
+        list(validate_files_against_policy(files, "/policy.xml", batch_size=1, workers=8))
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 0.8  # sequential would take 8 x 0.2 = 1.6 s
+
+    def test_error_in_a_batch_propagates(self, monkeypatch):
+        def broken_run(args, capture_output, text, env):
+            raise FileNotFoundError("mediaconch")
+        monkeypatch.setattr(cli.subprocess, "run", broken_run)
+
+        with pytest.raises(FileNotFoundError):
+            list(validate_files_against_policy(["/a.dpx", "/b.dpx"], "/policy.xml", batch_size=1, workers=2))
+
+
+class TestRealSubprocessParallelValidation:
+    """End-to-end through a real subprocess: a fake `mediaconch` script on PATH
+    that sleeps per file and fails any file whose name contains 'bad'."""
+
+    @pytest.fixture
+    def fake_mediaconch(self, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        script = bin_dir / "mediaconch"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, time\n"
+            "args = sys.argv[1:]\n"
+            "csv = '-fc' in args\n"
+            "files = [a for a in args[2:] if a != '-fc']\n"
+            "if csv: print('filename,overall')\n"
+            "for f in files:\n"
+            "    time.sleep(0.05)\n"
+            "    status = 'fail' if 'bad' in f else 'pass'\n"
+            "    print(f'{f},{status}' if csv else f'{status}! {f}')\n"
+        )
+        script.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def _config(self, workers, batch_size=5):
+        return Config(source_parent="", mkv_out_dir="", docs_dir="", mc_dir="",
+                      dpx_policy="/p.xml", wav_policy="/w.xml", attachment_size=1,
+                      mediaconch_batch_size=batch_size, mediaconch_workers=workers)
+
+    def test_parallel_is_faster_and_logs_every_file_in_order(self, fake_mediaconch, tmp_path, monkeypatch):
+        log = tmp_path / "process.log"
+        monkeypatch.setattr(cli, "LOG_FILE_PATH", str(log))
+        monkeypatch.setattr(cli, "MEDIACONCH_PROGRESS_EVERY", 10)
+        files = [f"/seq/frame{i:03d}.dpx" for i in range(40)]
+
+        start = time.monotonic()
+        assert cli.validate_and_log(files, "/p.xml", self._config(workers=8), "DPX") is True
+        parallel = time.monotonic() - start
+
+        text = log.read_text()
+        valid = [line.split("[VALID] ")[1] for line in text.splitlines() if "[VALID]" in line]
+        assert valid == [os.path.basename(f) for f in files]
+        assert "Progress: 40 of 40 files (100.0%)" in text
+        assert "8 parallel MediaConch processes, 5 files per call" in text
+        assert parallel < 40 * 0.05  # sequential floor is 2.0 s
+
+    def test_halts_at_first_invalid_file_with_detail(self, fake_mediaconch, tmp_path, monkeypatch):
+        log = tmp_path / "process.log"
+        monkeypatch.setattr(cli, "LOG_FILE_PATH", str(log))
+        files = [f"/seq/frame{i:03d}.dpx" for i in range(40)]
+        files[12] = "/seq/bad012.dpx"
+        files[33] = "/seq/bad033.dpx"
+
+        assert cli.validate_and_log(files, "/p.xml", self._config(workers=4), "DPX") is False
+
+        text = log.read_text()
+        assert "[INVALID] bad012.dpx" in text
+        assert "bad033" not in text
+        assert "[VALID] frame013.dpx" not in text  # nothing logged past the failure
+        assert "[MEDIACONCH OUTPUT]" in text and "fail! /seq/bad012.dpx" in text
+
+
+class TestOneFilePerCallDefault:
+    """MediaConch copies the first file's overall result to every file in a
+    multi-file call, so the default must be one file per call."""
+
+    def test_default_batch_size_is_one(self):
+        assert DEFAULT_MEDIACONCH_BATCH_SIZE == 1
+
+    def test_default_config_never_puts_two_files_in_one_call(self, monkeypatch):
+        calls = []
+        def fake_run(args, capture_output, text, env):
+            files = args[4:]
+            calls.append(files)
+            return FakeCompletedProcess(stdout="filename,overall\n" + "\n".join(f"{f},pass" for f in files))
+        monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        config = Config(source_parent="", mkv_out_dir="", docs_dir="", mc_dir="", dpx_policy="/p.xml",
+                        wav_policy="/w.xml", attachment_size=1)
+        files = [f"/seq/f{i:03d}.dpx" for i in range(25)]
+        list(validate_files_against_policy(files, "/p.xml", config.mediaconch_batch_size, config.mediaconch_workers))
+        assert len(calls) == 25 and all(len(c) == 1 for c in calls)
+
+    def test_batch_size_above_one_logs_a_warning(self, monkeypatch, tmp_path):
+        log = tmp_path / "process.log"
+        monkeypatch.setattr(cli, "LOG_FILE_PATH", str(log))
+        monkeypatch.setattr(cli.subprocess, "run",
+                            lambda args, capture_output, text, env: FakeCompletedProcess(
+                                stdout="filename,overall\n" + "\n".join(f"{f},pass" for f in args[4:])))
+        config = Config(source_parent="", mkv_out_dir="", docs_dir="", mc_dir="", dpx_policy="/p.xml",
+                        wav_policy="/w.xml", attachment_size=1, mediaconch_batch_size=50)
+        assert cli.validate_and_log(["/a.dpx", "/b.dpx"], "/p.xml", config, "DPX")
+        assert "WARNING: --mediaconch-batch-size is above 1" in log.read_text()
+
+
+class TestFormatValidationProgress:
+    def test_basic_line(self):
+        line = cli.format_validation_progress(1200, 12183, 300)
+        assert line.startswith("Progress: 1,200 of 12,183 files (9.8%), 4.0 files/s")
+        assert "about 46 min remaining" in line
+
+    def test_hours_for_long_remainders(self):
+        assert "about 2.0 h remaining" in cli.format_validation_progress(100, 7300, 100)
+
+    def test_finished_has_no_remaining_estimate(self):
+        line = cli.format_validation_progress(500, 500, 100)
+        assert line == "Progress: 500 of 500 files (100.0%), 5.0 files/s"
+
+    def test_zero_elapsed_is_safe(self):
+        assert cli.format_validation_progress(0, 10, 0) == "Progress: 0 of 10 files (0.0%)"
 
 
 class TestTopLevelSubcommands:

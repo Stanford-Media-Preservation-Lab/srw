@@ -148,3 +148,19 @@ gpu = true
         job = load_batch_config(config_path)[0]
         assert job.gpu is True
         assert "--gpu" in _job_command(job)
+
+
+class TestMediaconchWorkersOption:
+    def test_default_adds_no_flag(self, tmp_path):
+        cfg = tmp_path / "b.toml"
+        cfg.write_text('[[batch]]\nbatch_dir = "/mnt/raid1/batch1"\noutput_dir = "/mnt/a"\n')
+        job = load_batch_config(str(cfg))[0]
+        assert job.mediaconch_workers is None
+        assert "--mediaconch-workers" not in _job_command(job)
+
+    def test_value_is_forwarded(self, tmp_path):
+        cfg = tmp_path / "b.toml"
+        cfg.write_text('[[batch]]\nbatch_dir = "/mnt/raid1/batch1"\noutput_dir = "/mnt/a"\nmediaconch_workers = 3\n')
+        cmd = _job_command(load_batch_config(str(cfg))[0])
+        i = cmd.index("--mediaconch-workers")
+        assert cmd[i + 1] == "3"

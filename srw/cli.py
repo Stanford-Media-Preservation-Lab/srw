@@ -1,7 +1,7 @@
 """
 srw.cli — core logic for the SMPL RAWcooked Workflow tool.
 
-Stanford Media Preservation Lab -- v1.6.1, December 2026
+Stanford Media Preservation Lab -- v1.7.0, December 2026
 DPX --> FFv1/MKV batch preservation transcoding, with MD5 verification,
 MediaConch policy validation, and a resumable ten-step per-sequence log.
 """
@@ -18,22 +18,42 @@ import sys
 import argparse
 import tempfile
 import io
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Optional
 
-__version__ = "1.6.1"
+__version__ = "1.7.0"
 __release_date__ = "December 2026"
 
 DEFAULT_ATTACHMENT_SIZE = 5_000_000  # 5 MB; RAWcooked's own default is 1 MB
 
-# DPX sequences routinely run to tens or hundreds of thousands of frames.
-# MediaConch accepts a file list in one invocation (`mediaconch -p policy f1 f2 ...`),
-# so files are validated in batches rather than one subprocess per file — but the
-# full list still has to fit under the OS's ARG_MAX for a single exec, so it's
-# chunked. 2000 paths comfortably fits (even at ~150 bytes/path that's ~300KB,
-# well under the ~1-2MB ARG_MAX on Linux/macOS) while still cutting subprocess
-# count by ~2000x for a 100k-frame sequence.
-DEFAULT_MEDIACONCH_BATCH_SIZE = 2000
+# MediaConch validation (Steps 3-4): one file per mediaconch call, many calls
+# in parallel.
+#
+# Why one file per call: MediaConch's multi-file output is wrong. With several
+# files in one call (`mediaconch -p policy -fc f1 f2 ...`, and the same in the
+# -ft/-fs formats), every file's overall outcome -- and every nested
+# sub-policy's outcome -- is copied from the FIRST file in the list; only leaf
+# rule results are per-file. A bad frame after a good first frame is reported
+# as "pass". Found Dec 2026 with MediaConch 23.07 (Ubuntu 24.04's package);
+# v1.2.0-v1.6.1 batched 2000 files per call, so they effectively checked only
+# the first frame of each batch. A single-file call reports correctly.
+#
+# Why parallel: each file costs mediaconch ~0.5 s of mostly idle waiting (16
+# frames in one call: 8.3 s wall, 0.3 s CPU), which is why Step 3 took the
+# same ~0.53 s/frame on the Threadripper and the Xeon regardless of storage.
+# Separate processes overlap that waiting almost perfectly.
+DEFAULT_MEDIACONCH_BATCH_SIZE = 1
+
+# Parallel mediaconch processes. They're nearly idle (startup ~0.2 s CPU
+# each), so this can be generous; 16 brings ~12,000 frames from ~1h47m to
+# roughly 9 min. --mediaconch-workers 1 restores one-at-a-time.
+DEFAULT_MEDIACONCH_WORKERS = 16
+
+# Steps 3-4 log a progress line every this many files.
+MEDIACONCH_PROGRESS_EVERY = 250
 
 # FFv1 lossless encoding isn't guaranteed to shrink DPX-sized data by any
 # particular ratio -- a clean B&W scan can end up well under 50% of its DPX
@@ -223,6 +243,7 @@ class Config:
     wav_policy: str
     attachment_size: int
     mediaconch_batch_size: int = DEFAULT_MEDIACONCH_BATCH_SIZE
+    mediaconch_workers: int = DEFAULT_MEDIACONCH_WORKERS
     start_step: int = 1
     end_step: int = TOTAL_STEPS
     skip_preflight: bool = False
@@ -579,22 +600,126 @@ def run_mediaconch(policy_path, files, csv_format=False):
         return subprocess.run(args, capture_output=True, text=True, env=env)
 
 
-def validate_files_against_policy(files, policy_path, batch_size=DEFAULT_MEDIACONCH_BATCH_SIZE):
+def _mediaconch_passed_files(policy_path, chunk):
+    """Runs one CSV-format mediaconch call over `chunk` and returns the set of
+    file paths whose overall result is "pass"."""
+    result = run_mediaconch(policy_path, chunk, csv_format=True)
+    passed = set()
+    reader = csv.DictReader(io.StringIO(result.stdout))
+    for row in reader:
+        if row.get("overall") == "pass":
+            passed.add(row["filename"])
+    return passed
+
+
+def validate_files_against_policy(files, policy_path, batch_size=DEFAULT_MEDIACONCH_BATCH_SIZE, workers=1):
     """Validates files against a MediaConch policy in batches of one subprocess
     call per `batch_size` files (rather than one call per file), yielding
-    (file_path, is_valid) in the original file order. Batches are only run as
-    the caller actually consumes them, so a caller that stops at the first
-    invalid file (as process_sequence does) never pays for later batches."""
-    for i in range(0, len(files), batch_size):
-        chunk = files[i:i + batch_size]
-        result = run_mediaconch(policy_path, chunk, csv_format=True)
-        passed = set()
-        reader = csv.DictReader(io.StringIO(result.stdout))
-        for row in reader:
-            if row.get("overall") == "pass":
-                passed.add(row["filename"])
-        for f in chunk:
-            yield f, f in passed
+    (file_path, is_valid) in the original file order.
+
+    With workers=1, batches run one after another, and only as the caller
+    consumes them. With workers > 1, up to `workers` batches run at once in
+    separate mediaconch processes, with a bounded number queued ahead
+    (2 x workers), but results are still yielded strictly in file order. A
+    caller that stops at the first invalid file (as process_sequence does)
+    therefore sees exactly the same first failure as the sequential version;
+    batches that haven't started yet are cancelled, and the few already
+    running finish in the background (at most one batch's worth of time)."""
+    chunks = [files[i:i + batch_size] for i in range(0, len(files), batch_size)]
+
+    if workers <= 1:
+        for chunk in chunks:
+            passed = _mediaconch_passed_files(policy_path, chunk)
+            for f in chunk:
+                yield f, f in passed
+        return
+
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="srw-mediaconch")
+    pending = deque()
+    chunk_iter = iter(chunks)
+
+    def submit_next():
+        chunk = next(chunk_iter, None)
+        if chunk is not None:
+            pending.append((chunk, pool.submit(_mediaconch_passed_files, policy_path, chunk)))
+
+    try:
+        for _ in range(workers * 2):
+            submit_next()
+        while pending:
+            chunk, future = pending.popleft()
+            passed = future.result()
+            submit_next()
+            for f in chunk:
+                yield f, f in passed
+    finally:
+        # Runs on normal completion and when the caller stops early (the
+        # generator is closed): drop queued batches, don't wait on running ones.
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def format_validation_progress(done, total, elapsed_seconds):
+    """One-line progress summary for Steps 3-4, e.g.
+    'Progress: 1,200 of 12,183 files (9.8%), 4.1 files/s, about 45 min remaining'."""
+    pct = (done / total * 100) if total else 100.0
+    line = f"Progress: {done:,} of {total:,} files ({pct:.1f}%)"
+    if done and elapsed_seconds > 0:
+        rate = done / elapsed_seconds
+        line += f", {rate:.1f} files/s"
+        remaining = total - done
+        if remaining > 0:
+            minutes = remaining / rate / 60
+            if minutes < 1:
+                line += ", under a minute remaining"
+            elif minutes < 90:
+                line += f", about {minutes:.0f} min remaining"
+            else:
+                line += f", about {minutes / 60:.1f} h remaining"
+    return line
+
+
+def describe_mediaconch_parallelism(workers, batch_size):
+    per_call = "1 file per call" if batch_size == 1 else f"{batch_size} files per call"
+    if workers <= 1:
+        return f"1 MediaConch process, {per_call}"
+    return f"{workers} parallel MediaConch processes, {per_call}"
+
+
+def validate_and_log(files, policy_path, config, label):
+    """Shared Step 3/4 loop: validates `files`, logs [VALID]/[INVALID] per file
+    in original order plus a progress line after each batch, and on the first
+    invalid file re-runs it alone (non-CSV) to log MediaConch's full policy
+    detail. Returns True if every file passed, False at the first failure."""
+    total = len(files)
+    write_log(f"  Validating {total:,} {label} file(s): "
+              f"{describe_mediaconch_parallelism(config.mediaconch_workers, config.mediaconch_batch_size)}")
+    if config.mediaconch_batch_size > 1:
+        write_log("  WARNING: --mediaconch-batch-size is above 1. MediaConch's multi-file output reports every file's "
+                  "overall result as the first file's (MediaConch 23.07), so a bad file later in a batch can pass. "
+                  "Use 1 unless your MediaConch version is known to be fixed.")
+    start = time.monotonic()
+    done = 0
+    results = validate_files_against_policy(
+        files, policy_path, config.mediaconch_batch_size, config.mediaconch_workers)
+    try:
+        for path, is_valid in results:
+            f_name = os.path.basename(path)
+            if not is_valid:
+                # Re-run just this file for the full human-readable policy detail
+                res = run_mediaconch(policy_path, [path])
+                write_log(f"  [INVALID] {f_name}")
+                if res.stdout.strip():
+                    write_log(f"  [MEDIACONCH OUTPUT]\n{res.stdout.strip()}")
+                if res.stderr.strip():
+                    write_log(f"  [MEDIACONCH STDERR]\n{res.stderr.strip()}")
+                return False
+            write_log(f"  [VALID] {f_name}")
+            done += 1
+            if total > MEDIACONCH_PROGRESS_EVERY and (done % MEDIACONCH_PROGRESS_EVERY == 0 or done == total):
+                write_log(f"  {format_validation_progress(done, total, time.monotonic() - start)}")
+    finally:
+        results.close()
+    return True
 
 
 def verify_md5(file_path, md5_path):
@@ -906,18 +1031,8 @@ def process_sequence(source_folder_path, config: Config):
         write_banner("3. MEDIACONCH DPX VALIDATION")
         try:
             dpx_files = sorted(glob.glob(os.path.join(source_folder_path, "**/*.dpx"), recursive=True))
-            for dpx, is_valid in validate_files_against_policy(dpx_files, config.dpx_policy, config.mediaconch_batch_size):
-                f_name = os.path.basename(dpx)
-                if not is_valid:
-                    # Re-run just this file for the full human-readable policy detail
-                    res = run_mediaconch(config.dpx_policy, [dpx])
-                    write_log(f"  [INVALID] {f_name}")
-                    if res.stdout.strip():
-                        write_log(f"  [MEDIACONCH OUTPUT]\n{res.stdout.strip()}")
-                    if res.stderr.strip():
-                        write_log(f"  [MEDIACONCH STDERR]\n{res.stderr.strip()}")
-                    return "MediaConch DPX Policy Failure"
-                write_log(f"  [VALID] {f_name}")
+            if not validate_and_log(dpx_files, config.dpx_policy, config, "DPX"):
+                return "MediaConch DPX Policy Failure"
             mark_step_complete(3)
             step_log.append((3, "MEDIACONCH DPX VALIDATION", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "completed"))
         except Exception as e:
@@ -945,17 +1060,8 @@ def process_sequence(source_folder_path, config: Config):
             if not wav_files:
                 write_log("  No .wav files found (picture only). Skipping validation.")
             else:
-                for wav, is_valid in validate_files_against_policy(wav_files, config.wav_policy, config.mediaconch_batch_size):
-                    f_name = os.path.basename(wav)
-                    if not is_valid:
-                        res = run_mediaconch(config.wav_policy, [wav])
-                        write_log(f"  [INVALID] {f_name}")
-                        if res.stdout.strip():
-                            write_log(f"  [MEDIACONCH OUTPUT]\n{res.stdout.strip()}")
-                        if res.stderr.strip():
-                            write_log(f"  [MEDIACONCH STDERR]\n{res.stderr.strip()}")
-                        return "MediaConch WAV Policy Failure"
-                    write_log(f"  [VALID] {f_name}")
+                if not validate_and_log(wav_files, config.wav_policy, config, "WAV"):
+                    return "MediaConch WAV Policy Failure"
             mark_step_complete(4)
             step_log.append((4, "MEDIACONCH WAV VALIDATION", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "completed"))
         except Exception as e:
@@ -1187,7 +1293,12 @@ def add_run_arguments(parser):
     )
     parser.add_argument(
         "--mediaconch-batch-size", type=int, default=DEFAULT_MEDIACONCH_BATCH_SIZE,
-        help=f"Number of files validated per MediaConch invocation, instead of one process per file (default: {DEFAULT_MEDIACONCH_BATCH_SIZE})",
+        help=(f"Files per MediaConch invocation (default: {DEFAULT_MEDIACONCH_BATCH_SIZE}). Keep at 1: with several files "
+              "per call, MediaConch 23.07 reports every file's overall result as the first file's"),
+    )
+    parser.add_argument(
+        "--mediaconch-workers", type=int, default=DEFAULT_MEDIACONCH_WORKERS,
+        help=f"MediaConch processes run in parallel in Steps 3-4; 1 = one at a time (default: {DEFAULT_MEDIACONCH_WORKERS})",
     )
     parser.add_argument(
         "--start-step", type=int, default=1,
@@ -1321,12 +1432,15 @@ def run_main(args):
     """Runs the single-directory-set workflow. `args` is a parsed argparse.Namespace
     with the attributes defined by add_run_arguments() (source_dir, output_dir, docs_dir,
     mediaconch_dir, dpx_policy, wav_policy, attachment_size, mediaconch_batch_size,
-    start_step, end_step, skip_preflight, disk_space_margin, gpu)."""
+    mediaconch_workers, start_step, end_step, skip_preflight, disk_space_margin, gpu)."""
     if not (1 <= args.start_step <= TOTAL_STEPS) or not (1 <= args.end_step <= TOTAL_STEPS):
         print(f"FATAL ERROR: --start-step and --end-step must be between 1 and {TOTAL_STEPS}.")
         sys.exit(1)
     if args.start_step > args.end_step:
         print("FATAL ERROR: --start-step cannot be greater than --end-step.")
+        sys.exit(1)
+    if args.mediaconch_batch_size < 1 or args.mediaconch_workers < 1:
+        print("FATAL ERROR: --mediaconch-batch-size and --mediaconch-workers must be at least 1.")
         sys.exit(1)
     if args.disk_space_margin is not None and args.disk_space_margin <= 0:
         print("FATAL ERROR: --disk-space-margin must be greater than 0.")
@@ -1342,6 +1456,7 @@ def run_main(args):
         wav_policy=args.wav_policy or os.path.join(mc_dir, "WAV_policy.xml"),
         attachment_size=args.attachment_size,
         mediaconch_batch_size=args.mediaconch_batch_size,
+        mediaconch_workers=args.mediaconch_workers,
         start_step=args.start_step,
         end_step=args.end_step,
         skip_preflight=args.skip_preflight,
@@ -1371,6 +1486,7 @@ def run_main(args):
     print("=" * 60)
     print(f"Stanford Media Preservation Lab - srw v{__version__} ({__release_date__}) Workflow Active")
     print("Resumable Mode: Any failed step can be resumed")
+    print(f"Steps 3-4 MediaConch: {describe_mediaconch_parallelism(config.mediaconch_workers, config.mediaconch_batch_size)}")
     print(f"Step 6 encoder: {describe_encoder(config.gpu)}")
     print(f"Step 8 encoder: {describe_review_encoder(config.gpu)}")
     print("=" * 60)

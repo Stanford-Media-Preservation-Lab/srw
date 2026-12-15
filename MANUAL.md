@@ -2,7 +2,7 @@
 
 **SMPL RAWcooked Workflow** — Stanford Media Preservation Lab
 
-Version 1.6.1 · December 2026
+Version 1.7.0 · December 2026
 
 ---
 
@@ -47,7 +47,8 @@ project-directory/
 | `--dpx-policy` | `<mediaconch-dir>/DPX_SMPTE-CORE.xml` | DPX MediaConch policy path |
 | `--wav-policy` | `<mediaconch-dir>/WAV_policy.xml` | WAV MediaConch policy path |
 | `--attachment-size` | `5000000` (5 MB) | RAWcooked attachment size limit in bytes, passed as `-s` |
-| `--mediaconch-batch-size` | `2000` | Files validated per MediaConch invocation (steps 3–4), instead of one process per file |
+| `--mediaconch-workers` | `16` | MediaConch processes run in parallel in steps 3–4; `1` = one at a time (see [Step 3](#step-3-mediaconch-dpx-validation)) |
+| `--mediaconch-batch-size` | `1` | Files per MediaConch invocation (steps 3–4). **Keep at 1**: MediaConch's multi-file output is wrong (see [Known issues](#mediaconch-multi-file-results-copy-the-first-files-outcome)) |
 | `--start-step` | `1` | Skip steps before this one, treating them as already complete (see [below](#running-a-specific-step-range-start-step--end-step)) |
 | `--end-step` | `10` | Stop after this step instead of continuing to the end (see [below](#running-a-specific-step-range-start-step--end-step)) |
 | `--skip-preflight` | *(off)* | Skip the Step 0 pre-flight check |
@@ -155,10 +156,16 @@ Verifies each source file against its sidecar `.md5` checksum file. Halts immedi
 ### Step 3: MediaConch DPX Validation
 Validates every `.dpx` file against the DPX policy. Checks format, magic number, bit depth, endianness, compression, color space, and the SMPTE ST 268 header fields (see [DPX policy](#dpx-policy) for exactly what the lab policy covers). Halts on first invalid file (in original sorted order) and logs its full policy output.
 
-Files are validated in batches of `--mediaconch-batch-size` (default 2000) per MediaConch invocation, not one process per file — DPX sequences routinely run to tens or hundreds of thousands of frames, and one `mediaconch` (plus historically an extra shell + `mktemp`) process per file doesn't scale. Each batch call uses MediaConch's CSV output (`-fc`) to get a fast pass/fail per file; only the specific file that fails gets a second, single-file invocation to capture the full human-readable policy detail for the log — everything else is exactly as verbose as before, just far fewer processes spawned to get there. See [Why MediaConch validation is batched](#why-mediaconch-validation-is-batched-not-one-process-per-file) below.
+Each file is validated by its own `mediaconch` call (`--mediaconch-batch-size 1`), with 16 calls running at once (`--mediaconch-workers`). MediaConch spends about 0.5 s per DPX frame mostly waiting, with almost no CPU or disk activity, so a single process takes about 1 h 45 min for 12,000 frames on any machine; parallel processes overlap that waiting. Results are still handled strictly in the original file order, so the first invalid file reported is the same one a sequential run would find. When it is found, queued calls are cancelled, that file is re-run on its own to log MediaConch's full policy detail, and the step halts.
+
+One file per call is required for correct results, not just for speed: with several files in one call, MediaConch reports every file's overall result as the first file's. See [MediaConch multi-file results](#mediaconch-multi-file-results-copy-the-first-files-outcome).
+
+A progress line is logged every 250 files, for example `Progress: 1,250 of 12,183 files (10.3%), 22.4 files/s, about 8 min remaining`.
+
+**Choosing `--mediaconch-workers`.** The processes are nearly idle, so the default of 16 is safe on both workstations. On the Xeon (96 threads), 24–32 may be faster still; try it on a real sequence and compare the files/s in the progress line. With `srw batch`, every job runs its own pool, so three batches at the default run 48 `mediaconch` processes; set `mediaconch_workers` per entry to lower it.
 
 ### Step 4: MediaConch WAV Validation
-Validates any `.wav` files against the WAV policy (same batching mechanism as step 3, though batch size rarely matters here since sequences typically have only one or a few WAV files). If no WAV files are found, logs "No .wav files found (picture only)" and marks the step complete. Halts on invalid audio.
+Validates any `.wav` files against the WAV policy (same mechanism as step 3, though it rarely matters here since sequences typically have only one or a few WAV files). If no WAV files are found, logs "No .wav files found (picture only)" and marks the step complete. Halts on invalid audio.
 
 ### Step 5: Manifest Generation
 Creates an MD5 checksum manifest of all source files. **Critically, this is written into the source DPX folder** (not `--docs-dir`), named after the expected MKV output (e.g., `sequence_name.md5`). This placement causes RAWcooked to embed it natively as an attachment during encoding via `--all`.
@@ -261,7 +268,7 @@ Each sequence produces a detailed timestamped log at `{docs-dir}/{sequence_name}
 - On resumed runs, skipped steps pull their original timestamps from the log
 - If the tool is re-run after a failure, a `SCRIPT RESUMED` header is appended
 - A step bypassed via [`SKIP_STEPS`](#skipping-steps-skip_steps) writes a `>>> SKIPPED BY USER: Step N` marker instead, which the resume system also honors
-- The log's header banner records the `srw` version and release date (v1.6.1, December 2026)
+- The log's header banner records the `srw` version and release date (v1.7.0, December 2026)
 
 ### Example process summary block
 
@@ -332,11 +339,12 @@ WAV validation is optional by design: many film scans are picture-only. If no `.
 
 ```bash
 find . -maxdepth 1 -iname '*.dpx' -print0 | sort -z | \
-  xargs -0 -r mediaconch -p /path/to/MediaConch/DPX_SMPTE-CORE.xml -ft > report.txt
-grep '^  Outcome:' report.txt | sort | uniq -c
+  xargs -0 -r -n 1 -P 16 sh -c 'HOME=$(mktemp -d); mediaconch -p /path/to/MediaConch/DPX_SMPTE-CORE.xml -fs "$1"; rm -rf "$HOME"' _ > report.txt
+grep -c '^pass!' report.txt; grep '^fail!' report.txt | sort
+grep -- '--   \[fail:' report.txt | sort | uniq -c
 ```
 
-The overall result for each frame is the line that starts with exactly two spaces and `Outcome:`. Lines for individual rules are indented further. MediaConch writes output only when each command finishes, so `report.txt` stays empty for a long time on a large sequence; `pgrep -a mediaconch` confirms it is still running.
+`-n 1` (one file per `mediaconch` call) is essential: with several files per call, MediaConch reports every file's overall result as the first file's (see [Known issues](#mediaconch-multi-file-results-copy-the-first-files-outcome)). `-P 16` runs 16 calls at once, and the temporary `HOME` keeps MediaConch from reusing cached results. Each frame gets a `pass!` or `fail!` line; failing frames are followed by the rules they fail, which the last command counts. Lines can arrive out of order, which is why the failures are sorted.
 
 ---
 
@@ -364,12 +372,15 @@ An earlier version deleted each source file's sidecar `.md5` immediately after s
 
 But deleting them outright also throws away the only baseline for re-verifying the original transfer's integrity later — if the tool is interrupted or halted anywhere in steps 3-9 and re-run from scratch, or if someone wants to confirm months later that the DPX files haven't silently changed since ingest, there's nothing left to check against. So step 2 now *relocates* each sidecar out of the source folder (satisfying RAWcooked's constraint) into `{docs-dir}/{sequence_name}_source_md5_sidecars/` instead of deleting it, and keeps it there permanently — the storage cost is negligible (tens of bytes per file) next to the actual DPX/MKV data.
 
-### Why MediaConch validation is batched, not one process per file
-An earlier version ran `mediaconch` once per DPX file — worse, via a `HOME=$(mktemp -d) mediaconch ...` shell string, which spawned a bash shell *and* a `mktemp` process in addition to `mediaconch` itself for every single file, and never cleaned up the temp directory `mktemp -d` created. For a 100,000-frame sequence that's 300,000 process spawns and 100,000 leaked directories.
+### Why MediaConch validation runs one file per call, in parallel
+An early version ran `mediaconch` once per DPX file through a `HOME=$(mktemp -d) mediaconch ...` shell string: a bash shell and a `mktemp` process for every file, and a temporary directory that was never cleaned up. v1.2.0 replaced that with batches of 2000 files per call, read through MediaConch's CSV output (`-fc`).
 
-MediaConch's CLI natively accepts a file list in one invocation (`mediaconch -p policy file1 file2 ...`) and, with `-fc` (CSV format), returns one row per file with a clean pass/fail column — so `srw` now validates files in batches of `--mediaconch-batch-size` (default 2000; chunked mainly to stay well under the OS's `ARG_MAX` for a single exec, not because MediaConch needs it). The temp `HOME` MediaConch reads/writes config and cache under is still isolated per call (so concurrent `srw` invocations, e.g. under [batch mode](#batch-mode), don't collide on it), but it's created and cleaned up directly in Python (`tempfile.TemporaryDirectory`) instead of via a shell subprocess.
+v1.7.0 goes back to one file per call, for two reasons found while measuring Step 3:
 
-Halt-on-first-invalid-file semantics and the full human-readable policy detail in the log are unchanged: batches are only evaluated as far as the caller consumes them, so once an invalid file is found, no later batches run, and that one file gets a second, single-file `mediaconch` call to capture its full policy output for the log — exactly as verbose as before, just far fewer processes to get there.
+1. **Correctness.** MediaConch's multi-file output copies the first file's overall outcome to every file in the call (see [Known issues](#mediaconch-multi-file-results-copy-the-first-files-outcome)). With 2000 files per call, v1.2.0–v1.6.1 effectively checked only the first frame of each batch.
+2. **Speed.** Each file costs MediaConch about 0.5 s, almost all of it waiting rather than working (16 frames: 8.3 s elapsed, 0.3 s of CPU). Batching saved only process start-up time, about 0.2 s per file. Running 16 single-file calls at once overlaps the waiting: in testing, 16 frames took 0.7 s instead of 8.5 s.
+
+The shell-free design from v1.2.0 stays: each call gets its own temporary `HOME` (so MediaConch doesn't reuse cached results, and concurrent jobs don't collide), created and removed in Python. Calls run from a thread pool with a bounded queue, and results are consumed in file order, so the halt-at-first-invalid-file behavior and the logged policy detail are the same as before.
 
 ---
 
@@ -391,11 +402,19 @@ Halt-on-first-invalid-file semantics and the full human-readable policy detail i
 
 **Update (Nov 2026):** not reproduced on the Threadripper with RAWcooked 26.11, which rewrote file reading, hashing and decoding. Full-length `--all` runs, CPU and `--gpu`, have passed there since.
 
-### No live progress output during Step 3
+### MediaConch multi-file results copy the first file's outcome
 
-**Symptom:** Step 3 can appear to hang. MediaConch results are logged only after each batch of `--mediaconch-batch-size` files (default 2000) returns, so the terminal shows nothing between batches. On a 16mm sequence with roughly 37 MB frames (about 2 frames per second), the gap was around 17 minutes between updates.
+**Symptom:** when one `mediaconch` call checks several files (`mediaconch -p policy -fc f1 f2 ...`, and the same with `-ft` or `-fs`), every file's overall outcome, and the outcome of every nested sub-policy, is the first file's. If the first file passes, a failing file later in the list is reported as passing; if the first fails, every file is reported as failing. Only the individual (leaf) rule results are correct per file. A file checked on its own is reported correctly.
 
-**Status:** known and expected. The step is working, and the log eventually shows each batch. A live progress counter is planned for a later revision. Until then, `pgrep -a mediaconch` confirms the validation process is still running.
+**Found:** December 2026, with MediaConch 23.07 (Ubuntu 24.04's `mediaconch` package), using real 3824×2560 DPX frames and a PNG renamed to `.dpx` in the middle of the list.
+
+**Impact:** `srw` v1.2.0–v1.6.1 validated 2000 files per call, so Step 3 effectively applied the policy only to the first frame of each 2000-frame batch. Sequences processed with those versions can be re-checked with the by-hand command under [DPX policy](#dpx-policy).
+
+**Status:** fixed in v1.7.0 by validating one file per call (in parallel, so it is also much faster). Setting `--mediaconch-batch-size` above 1 logs a warning. Not yet reported to MediaArea; check whether newer MediaConch releases still behave this way before relying on multi-file calls anywhere.
+
+### Step 3 progress output (resolved in v1.7.0)
+
+Before v1.7.0, results were logged only after each 2000-file batch returned, so Step 3 could show nothing for about 17 minutes at a time. It now logs a progress line every 250 files, with the rate and an estimate of the time remaining.
 
 ### RAWcooked reversibility data must be the last attachment
 See [Key design decisions](#why-there-is-no-post-encode-attachment-step) above. Confirmed by extracting and re-attaching the reversibility data in last position, which restored reversal functionality.
@@ -483,7 +502,8 @@ attachment_size = 8000000                        # overrides the srw run default
 start_step = 3                                   # forwarded as --start-step to this batch's srw run
 end_step = 4                                      # forwarded as --end-step
 skip_preflight = true                            # forwarded as --skip-preflight
-gpu = true                                       # forwarded as --gpu (GPU encode in Step 6)
+gpu = true                                       # forwarded as --gpu (GPU encode in Steps 6 and 8)
+mediaconch_workers = 8                           # forwarded as --mediaconch-workers
 ```
 
 With `gpu = true` on several entries, keep `--max-parallel` low: parallel GPU encodes share one card (see [GPU encoding](#gpu-encoding---gpu)).
@@ -524,6 +544,6 @@ Each job's full console output (identical to what `srw run` would print directly
 | `CRITICAL ERROR: Missing MD5 for {file}` | Sidecar `.md5` missing for a source file | Add the missing sidecar checksum before re-running |
 | `[INVALID] {file}` in step 3/4 | File fails MediaConch policy | Check the logged policy output; the file's actual content (not its extension) failed a rule |
 | Step 3 stops at the first invalid frame but you need to know how many frames fail, and which rules | Step 3 halts on the first invalid file by design | Run MediaConch over the whole sequence by hand; see [DPX policy](#dpx-policy) |
-| Step 3 prints nothing for many minutes | Results are logged only after each `--mediaconch-batch-size` batch returns; there is no live progress output yet (see [Known issues](#known-issues-and-investigations)) | Normal. Check that it is running with `pgrep -a mediaconch` |
+| Step 3 prints nothing for many minutes | Running v1.6.1 or earlier, which logs only after each 2000-file batch | Update to v1.7.0, which logs progress every 250 files. Meanwhile `pgrep -a mediaconch` confirms it is running |
 | `CRITICAL: Missing '{sequence_name}.xml'` | No metadata XML in `--docs-dir` | Add `{docs-dir}/{sequence_name}.xml` before re-running (pre-flight normally catches this first) |
 | Return code -11 during step 6 | See [Known issues](#known-issues-and-investigations) | Re-run; the resume system will retry step 6 |
