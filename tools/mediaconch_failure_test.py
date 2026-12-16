@@ -159,10 +159,13 @@ Next:
        mkdir -p {dest}/Documents
        {srw} run --source-dir {dest}/Source --docs-dir {dest}/Documents --output-dir /tmp \\
          --start-step 3 --end-step 3 --skip-preflight
-  2. Whole-sequence check (expect exactly {len(rows)} failures):
+  2. Whole-sequence check (expect exactly {len(rows)} failures; silent while it runs, about 10 min per
+     12,000 frames; `ls {dest}/results | wc -l` in another terminal shows progress):
        cd {target}
-       find . -maxdepth 1 -iname '*.dpx' -print0 | sort -z | \\
-         xargs -0 -r -n 1 -P 16 sh -c 'HOME=$(mktemp -d); mediaconch -p {policy} -fs "$1"; rm -rf "$HOME"' _ > {dest}/report.txt
+       mkdir -p {dest}/results
+       find . -maxdepth 1 -iname '*.dpx' -print0 | sort -z | R={dest}/results \\
+         xargs -0 -r -n 1 -P 16 sh -c 'HOME=$(mktemp -d); mediaconch -p {policy} -fs "$1" > "$R/${{1##*/}}.txt"; rm -rf "$HOME"' _
+       find {dest}/results -name '*.txt' | sort | xargs cat > {dest}/report.txt
   3. Compare both with the answer key:
        python3 {me} check --dest {dest} --report {dest}/report.txt --srw-log {dest}/Documents/{reel}_process.log
 """)

@@ -354,13 +354,15 @@ WAV validation is optional by design: many film scans are picture-only. If no `.
 **Checking a whole sequence by hand.** `srw` stops at the first invalid frame, so it does not show how many frames fail or which rules they fail. To see that, run MediaConch directly from inside the sequence folder and save the report:
 
 ```bash
-find . -maxdepth 1 -iname '*.dpx' -print0 | sort -z | \
-  xargs -0 -r -n 1 -P 16 sh -c 'HOME=$(mktemp -d); mediaconch -p /path/to/MediaConch/DPX_SMPTE-CORE.xml -fs "$1"; rm -rf "$HOME"' _ > report.txt
-grep -c '^pass!' report.txt; grep '^fail!' report.txt | sort
+R=$(mktemp -d)
+find . -maxdepth 1 -iname '*.dpx' -print0 | sort -z | R="$R" \
+  xargs -0 -r -n 1 -P 16 sh -c 'HOME=$(mktemp -d); mediaconch -p /path/to/MediaConch/DPX_SMPTE-CORE.xml -fs "$1" > "$R/${1##*/}.txt"; rm -rf "$HOME"' _
+find "$R" -name '*.txt' | sort | xargs cat > report.txt; rm -rf "$R"
+grep -c '^pass!' report.txt; grep '^fail!' report.txt
 grep -- '--   \[fail:' report.txt | sort | uniq -c
 ```
 
-`-n 1` (one file per `mediaconch` call) matters: with several files per call, MediaConch can report the wrong result for some files (see [Known issues](#mediaconch-multi-file-results-can-be-wrong)). `-P 16` runs 16 calls at once, and the temporary `HOME` keeps MediaConch from reusing cached results. Each frame gets a `pass!` or `fail!` line; failing frames are followed by the rules they fail, which the last command counts. Lines can arrive out of order, which is why the failures are sorted.
+`-n 1` (one file per `mediaconch` call) matters: with several files per call, MediaConch can report the wrong result for some files (see [Known issues](#mediaconch-multi-file-results-can-be-wrong)). `-P 16` runs 16 calls at once, and the temporary `HOME` keeps MediaConch from reusing cached results. Each call writes its result to its own small file, which are then joined in frame order: writing all 16 calls straight into one file can interleave their output (in testing, a passing frame's line landed in the middle of a failing frame's multi-line report and was lost). Each frame gets a `pass!` or `fail!` line; failing frames are followed by the rules they fail, which the last command counts. The terminal stays silent while it runs; `ls "$R" | wc -l` in a second terminal shows how many frames are done.
 
 **Testing validation with planted failures.** `tools/mediaconch_failure_test.py` checks that Step 3 and the by-hand command really catch bad frames. `make` copies a reel (with `cp --reflink`, which on an XFS volume such as the Xeon's `/mnt/staging` is instant and takes no extra space), damages randomly chosen frames in ways the lab policy must reject, and writes an answer key; `check` then confirms that srw halted at the first damaged frame with the right reason, and that the by-hand report lists exactly the damaged frames. `make` prints the commands to run in between.
 
