@@ -162,18 +162,21 @@ One file per call is required for correct results, not just for speed: with seve
 
 A progress line is logged every 250 files, for example `Progress: 1,250 of 12,183 files (10.3%), 22.4 files/s, about 8 min remaining`.
 
-**Measured speed.** The Xeon (96 threads), 12,183 frames of 3824×2560 10-bit DPX read from the 4-drive RAID 0 staging volume, December 2026:
+**Measured speed.** The same reel, 12,183 frames of 3824×2560 10-bit DPX, on both workstations, December 2026 (cold file cache except where noted):
 
-| `--mediaconch-workers` | Files/s | Step 3 time |
-|---|---|---|
-| v1.6.1 (2000 files per call, one process) | 1.9 | 1 h 47 min |
-| 16 | 19.6 | 10 min 20 s (file cache partly warm) |
-| 32 | 36.4 | 5 min 35 s |
-| 48 (the Xeon's default) | 51.0 | 4 min 00 s |
+| Machine | `--mediaconch-workers` | Files/s | Step 3 time |
+|---|---|---|---|
+| Xeon (96 threads, 4-drive RAID 0 staging) | v1.6.1 (2000 files per call, one process) | 1.9 | 1 h 47 min |
+| | 16 | 19.6 | 10 min 20 s (file cache partly warm) |
+| | 32 | 36.4 | 5 min 35 s |
+| | 48 (default) | 51.0 | 4 min 00 s |
+| Threadripper (32 threads, NVMe RAID) | v1.6.1 | about 1.9 | about 1 h 46 min |
+| | 16 (default) | 15.6 | about 13 min |
+| | 32 | 22.3 | about 9 min |
 
-Speed rises almost in step with the number of workers. CPU use stayed around 20–30% per thread at 48 workers, and memory use didn't change.
+On the Xeon, speed rises almost in step with the number of workers; CPU use stayed around 20–30% per thread at 48 workers, and memory use didn't change. The Threadripper gains less above its default, because 32 workers fill all 32 of its threads and each `mediaconch` call needs a little CPU to start. MediaConch reads only each frame's header (about 2.5 MB/s of disk reads in total), so storage speed hardly matters for this step.
 
-**Choosing `--mediaconch-workers`.** The default, half the CPU threads, gives 48 on the Xeon and 16 on the Threadripper; use the flag to override it. Each `mediaconch` process is mostly waiting, so more workers cost little, but beyond about 48 the gains are small (32 → 48 saved about 1½ minutes on a 12,000-frame reel).
+**Choosing `--mediaconch-workers`.** The default, half the CPU threads, gives 48 on the Xeon and 16 on the Threadripper; use the flag to override it. Each `mediaconch` process is mostly waiting, so more workers cost little, but the extra time saved is small: on a 12,000-frame reel, 32 → 48 saved about 1½ minutes on the Xeon, and 16 → 32 about 4 minutes on the Threadripper. Half the threads leaves the rest of the CPU free for other work running at the same time, such as a CPU encode in another batch; when nothing else is running, all the threads (`--mediaconch-workers 32` on the Threadripper) is a little faster.
 
 **When several batches run at once, lower it per batch.** Every `srw run` has its own pool of workers, so three batches validating at the same time on the Xeon would run 3 × 48 = 144 `mediaconch` processes. In `srw batch`, set `mediaconch_workers` on each `[[batch]]` entry (for example `mediaconch_workers = 16` for three batches); for separate terminals, pass `--mediaconch-workers 16` to each `run_srw.py run`. Roughly, divide the default by the number of batches you run together.
 
