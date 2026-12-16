@@ -417,8 +417,8 @@ class TestRealSubprocessParallelValidation:
 
 
 class TestOneFilePerCallDefault:
-    """MediaConch copies the first file's overall result to every file in a
-    multi-file call, so the default must be one file per call."""
+    """MediaConch's multi-file results can be wrong (policy-dependent), so the
+    default must be one file per call."""
 
     def test_default_batch_size_is_one(self):
         assert DEFAULT_MEDIACONCH_BATCH_SIZE == 1

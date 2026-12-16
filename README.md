@@ -60,7 +60,7 @@ See `srw run --help` for the full flag reference.
 
 ### MediaConch validation speed (`--mediaconch-workers`)
 
-Steps 3–4 run many `mediaconch` processes at once, one file each (`--mediaconch-workers`, default half the CPU threads: 48 on the Xeon, 16 on the Threadripper). MediaConch spends about 0.5 s per DPX frame mostly waiting, so on the Xeon this took Step 3 for a 12,183-frame reel from 1 h 47 min to 4 min. When several batches run at the same time, each runs its own pool, so lower `--mediaconch-workers` (or `mediaconch_workers` in `srw batch`) for each one. One file per call is also needed for correct results: MediaConch's multi-file output reports every file's overall result as the first file's, so v1.2.0–v1.6.1 effectively checked only the first frame of each 2000-frame batch. Details: [MANUAL.md](MANUAL.md#mediaconch-multi-file-results-copy-the-first-files-outcome).
+Steps 3–4 run many `mediaconch` processes at once, one file each (`--mediaconch-workers`, default half the CPU threads: 48 on the Xeon, 16 on the Threadripper). MediaConch spends about 0.5 s per DPX frame mostly waiting, so on the Xeon this took Step 3 for a 12,183-frame reel from 1 h 47 min to 4 min. When several batches run at the same time, each runs its own pool, so lower `--mediaconch-workers` (or `mediaconch_workers` in `srw batch`) for each one. One file per call is also the safe choice: with several files per call, MediaConch can give some files the wrong result, depending on the policy (the lab DPX policy wasn't affected in testing). Details: [MANUAL.md](MANUAL.md#mediaconch-multi-file-results-can-be-wrong).
 
 ### GPU encoding (`--gpu`)
 

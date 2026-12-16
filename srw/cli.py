@@ -32,14 +32,17 @@ DEFAULT_ATTACHMENT_SIZE = 5_000_000  # 5 MB; RAWcooked's own default is 1 MB
 # MediaConch validation (Steps 3-4): one file per mediaconch call, many calls
 # in parallel.
 #
-# Why one file per call: MediaConch's multi-file output is wrong. With several
-# files in one call (`mediaconch -p policy -fc f1 f2 ...`, and the same in the
-# -ft/-fs formats), every file's overall outcome -- and every nested
-# sub-policy's outcome -- is copied from the FIRST file in the list; only leaf
-# rule results are per-file. A bad frame after a good first frame is reported
-# as "pass". Found Dec 2026 with MediaConch 23.07 (Ubuntu 24.04's package);
-# v1.2.0-v1.6.1 batched 2000 files per call, so they effectively checked only
-# the first frame of each batch. A single-file call reports correctly.
+# Why one file per call: MediaConch's multi-file output can't be trusted.
+# With several files in one call (`mediaconch -p policy -fc f1 f2 ...`, and
+# the same in the -ft/-fs formats), MediaConch 23.07 (Ubuntu 24.04's package)
+# gave some files the wrong overall outcome, in both directions, depending on
+# the policy: with a policy of only "Format is DPX" or only a width rule, a bad
+# frame batched after a good one passed; with "Project value present" added, a
+# good frame batched with a bad one failed. With the full lab DPX policy,
+# batched results matched single-file results in every case tried (8 kinds of
+# damage, repeated runs), so v1.2.0-v1.6.1's 2000-files-per-call validation
+# was very likely right in practice. But the cause isn't known and a policy
+# edit could expose it, while a single-file call is always right.
 #
 # Why parallel: each file costs mediaconch ~0.5 s of mostly idle waiting (16
 # frames in one call: 8.3 s wall, 0.3 s CPU), which is why Step 3 took the
@@ -710,8 +713,8 @@ def validate_and_log(files, policy_path, config, label):
     write_log(f"  Validating {total:,} {label} file(s): "
               f"{describe_mediaconch_parallelism(config.mediaconch_workers, config.mediaconch_batch_size)}")
     if config.mediaconch_batch_size > 1:
-        write_log("  WARNING: --mediaconch-batch-size is above 1. MediaConch's multi-file output reports every file's "
-                  "overall result as the first file's (MediaConch 23.07), so a bad file later in a batch can pass. "
+        write_log("  WARNING: --mediaconch-batch-size is above 1. With several files per call, MediaConch 23.07 can "
+                  "report the wrong overall result for some files (depending on the policy), so a bad file could pass. "
                   "Use 1 unless your MediaConch version is known to be fixed.")
     start = time.monotonic()
     done = 0
@@ -1310,7 +1313,7 @@ def add_run_arguments(parser):
     parser.add_argument(
         "--mediaconch-batch-size", type=int, default=DEFAULT_MEDIACONCH_BATCH_SIZE,
         help=(f"Files per MediaConch invocation (default: {DEFAULT_MEDIACONCH_BATCH_SIZE}). Keep at 1: with several files "
-              "per call, MediaConch 23.07 reports every file's overall result as the first file's"),
+              "per call, MediaConch 23.07 can report the wrong overall result for some files"),
     )
     parser.add_argument(
         "--mediaconch-workers", type=int, default=DEFAULT_MEDIACONCH_WORKERS,

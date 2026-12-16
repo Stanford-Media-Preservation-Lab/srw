@@ -48,7 +48,7 @@ project-directory/
 | `--wav-policy` | `<mediaconch-dir>/WAV_policy.xml` | WAV MediaConch policy path |
 | `--attachment-size` | `5000000` (5 MB) | RAWcooked attachment size limit in bytes, passed as `-s` |
 | `--mediaconch-workers` | half the CPU threads | MediaConch processes run in parallel in steps 3–4 (48 on the Xeon, 16 on the Threadripper); `1` = one at a time (see [Step 3](#step-3-mediaconch-dpx-validation)) |
-| `--mediaconch-batch-size` | `1` | Files per MediaConch invocation (steps 3–4). **Keep at 1**: MediaConch's multi-file output is wrong (see [Known issues](#mediaconch-multi-file-results-copy-the-first-files-outcome)) |
+| `--mediaconch-batch-size` | `1` | Files per MediaConch invocation (steps 3–4). **Keep at 1**: MediaConch's multi-file results can be wrong (see [Known issues](#mediaconch-multi-file-results-can-be-wrong)) |
 | `--start-step` | `1` | Skip steps before this one, treating them as already complete (see [below](#running-a-specific-step-range-start-step--end-step)) |
 | `--end-step` | `10` | Stop after this step instead of continuing to the end (see [below](#running-a-specific-step-range-start-step--end-step)) |
 | `--skip-preflight` | *(off)* | Skip the Step 0 pre-flight check |
@@ -158,7 +158,7 @@ Validates every `.dpx` file against the DPX policy. Checks format, magic number,
 
 Each file is validated by its own `mediaconch` call (`--mediaconch-batch-size 1`), with many calls running at once (`--mediaconch-workers`, default half the machine's CPU threads). MediaConch spends about 0.5 s per DPX frame mostly waiting, with almost no CPU or disk activity, so a single process takes about 1 h 45 min for 12,000 frames on any machine; parallel processes overlap that waiting. Results are still handled strictly in the original file order, so the first invalid file reported is the same one a sequential run would find. When it is found, queued calls are cancelled, that file is re-run on its own to log MediaConch's full policy detail, and the step halts.
 
-One file per call is required for correct results, not just for speed: with several files in one call, MediaConch reports every file's overall result as the first file's. See [MediaConch multi-file results](#mediaconch-multi-file-results-copy-the-first-files-outcome).
+One file per call is also the safe choice for correctness: with several files in one call, MediaConch can give some files the wrong result, depending on the policy. See [MediaConch multi-file results](#mediaconch-multi-file-results-can-be-wrong).
 
 A progress line is logged every 250 files, for example `Progress: 1,250 of 12,183 files (10.3%), 22.4 files/s, about 8 min remaining`.
 
@@ -360,7 +360,15 @@ grep -c '^pass!' report.txt; grep '^fail!' report.txt | sort
 grep -- '--   \[fail:' report.txt | sort | uniq -c
 ```
 
-`-n 1` (one file per `mediaconch` call) is essential: with several files per call, MediaConch reports every file's overall result as the first file's (see [Known issues](#mediaconch-multi-file-results-copy-the-first-files-outcome)). `-P 16` runs 16 calls at once, and the temporary `HOME` keeps MediaConch from reusing cached results. Each frame gets a `pass!` or `fail!` line; failing frames are followed by the rules they fail, which the last command counts. Lines can arrive out of order, which is why the failures are sorted.
+`-n 1` (one file per `mediaconch` call) matters: with several files per call, MediaConch can report the wrong result for some files (see [Known issues](#mediaconch-multi-file-results-can-be-wrong)). `-P 16` runs 16 calls at once, and the temporary `HOME` keeps MediaConch from reusing cached results. Each frame gets a `pass!` or `fail!` line; failing frames are followed by the rules they fail, which the last command counts. Lines can arrive out of order, which is why the failures are sorted.
+
+**Testing validation with planted failures.** `tools/mediaconch_failure_test.py` checks that Step 3 and the by-hand command really catch bad frames. `make` copies a reel (with `cp --reflink`, which on an XFS volume such as the Xeon's `/mnt/staging` is instant and takes no extra space), damages randomly chosen frames in ways the lab policy must reject, and writes an answer key; `check` then confirms that srw halted at the first damaged frame with the right reason, and that the by-hand report lists exactly the damaged frames. `make` prints the commands to run in between.
+
+```bash
+python3 ~/srw/tools/mediaconch_failure_test.py make --source /mnt/staging/RAWcooked_1/batch_1/Source/ys057gz3885_pm --dest /mnt/staging/mc_failtest
+```
+
+The seven kinds of damage (blank Project or Creator field, image orientation 2, signed data, 8-bit depth, bad border validity, and a PNG renamed `.dpx`) were each confirmed to fail the lab policy. Two kinds the lab policy does **not** catch, so they aren't planted: a frame cut down to its header (Step 2's checksums catch that) and a frame position field set to the DPX "undefined" value (all 0xFF bytes), which MediaInfo still reports as present.
 
 ---
 
@@ -393,7 +401,7 @@ An early version ran `mediaconch` once per DPX file through a `HOME=$(mktemp -d)
 
 v1.7.0 goes back to one file per call, for two reasons found while measuring Step 3:
 
-1. **Correctness.** MediaConch's multi-file output copies the first file's overall outcome to every file in the call (see [Known issues](#mediaconch-multi-file-results-copy-the-first-files-outcome)). With 2000 files per call, v1.2.0–v1.6.1 effectively checked only the first frame of each batch.
+1. **Correctness.** MediaConch's multi-file output can give some files the wrong overall outcome, depending on the policy (see [Known issues](#mediaconch-multi-file-results-can-be-wrong)). The lab DPX policy wasn't affected in testing, but one file per call doesn't depend on that.
 2. **Speed.** Each file costs MediaConch about 0.5 s, almost all of it waiting rather than working (16 frames: 8.3 s elapsed, 0.3 s of CPU). Batching saved only process start-up time, about 0.2 s per file. Running single-file calls in parallel overlaps the waiting: on the Xeon, Step 3 for a 12,183-frame reel went from 1 h 47 min to 4 min with 48 workers (see [Step 3](#step-3-mediaconch-dpx-validation)).
 
 The shell-free design from v1.2.0 stays: each call gets its own temporary `HOME` (so MediaConch doesn't reuse cached results, and concurrent jobs don't collide), created and removed in Python. Calls run from a thread pool with a bounded queue, and results are consumed in file order, so the halt-at-first-invalid-file behavior and the logged policy detail are the same as before.
@@ -418,15 +426,18 @@ The shell-free design from v1.2.0 stays: each call gets its own temporary `HOME`
 
 **Update (Nov 2026):** not reproduced on the Threadripper with RAWcooked 26.11, which rewrote file reading, hashing and decoding. Full-length `--all` runs, CPU and `--gpu`, have passed there since.
 
-### MediaConch multi-file results copy the first file's outcome
+### MediaConch multi-file results can be wrong
 
-**Symptom:** when one `mediaconch` call checks several files (`mediaconch -p policy -fc f1 f2 ...`, and the same with `-ft` or `-fs`), every file's overall outcome, and the outcome of every nested sub-policy, is the first file's. If the first file passes, a failing file later in the list is reported as passing; if the first fails, every file is reported as failing. Only the individual (leaf) rule results are correct per file. A file checked on its own is reported correctly.
+**Symptom:** when one `mediaconch` call checks several files (`mediaconch -p policy -fc f1 f2 ...`, and the same with `-ft` or `-fs`), some files can get the wrong overall outcome, in either direction. With MediaConch 23.07 (Ubuntu 24.04's `mediaconch` package), synthetic 3824×2560 DPX frames and small test policies:
 
-**Found:** December 2026, with MediaConch 23.07 (Ubuntu 24.04's `mediaconch` package), using real 3824×2560 DPX frames and a PNG renamed to `.dpx` in the middle of the list.
+- a policy of only "Format is DPX" (or only a width rule): a bad frame checked after a good one was reported as **passing**;
+- the same policy plus "Project value present": a good frame checked with a bad one was reported as **failing**.
 
-**Impact:** `srw` v1.2.0–v1.6.1 validated 2000 files per call, so Step 3 effectively applied the policy only to the first frame of each 2000-frame batch. Sequences processed with those versions can be re-checked with the by-hand command under [DPX policy](#dpx-policy).
+Each file checked on its own was always reported correctly.
 
-**Status:** fixed in v1.7.0 by validating one file per call (in parallel, so it is also much faster). Setting `--mediaconch-batch-size` above 1 logs a warning. Not yet reported to MediaArea; check whether newer MediaConch releases still behave this way before relying on multi-file calls anywhere.
+**With the lab DPX policy:** batched results matched single-file results in every case tried: seven kinds of header damage, a PNG renamed `.dpx`, and a frame failing only the width check, over repeated runs. So `srw` v1.2.0–v1.6.1, which validated 2000 files per call with this policy, very likely gave correct results in practice.
+
+**Status:** the cause isn't known, so it could surface after a policy change. v1.7.0 validates one file per call, which is always correct and, run in parallel, much faster. Setting `--mediaconch-batch-size` above 1 logs a warning. Not yet reported to MediaArea; worth checking against newer MediaConch releases.
 
 ### Step 3 progress output (resolved in v1.7.0)
 
